@@ -237,6 +237,20 @@ ctest
 
 Or run test binaries directly from the generated `build/tests/` directory.
 
+## Benchmarks
+
+The runtime's descriptor bookkeeping has a benchmark that CI runs on Linux and
+macOS and fails if per-operation cost starts to grow with the number of
+connections. It is off by default and meant for a Release build:
+
+```bash
+cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DBB_BUILD_BENCHMARKS=ON
+cmake --build build-rel --target bb_runtime_fd_bench
+build-rel/bench/bb_runtime_fd_bench --check
+```
+
+See [docs/runtime/benchmarks.md](docs/runtime/benchmarks.md).
+
 ---
 
 # Design Philosophy

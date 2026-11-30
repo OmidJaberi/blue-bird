@@ -34,6 +34,16 @@ cmake .. -DBB_WITH_TLS=ON
 make
 ```
 
+To also build the runtime benchmark (off by default; use a Release build for
+meaningful numbers):
+
+```bash
+cmake .. -DCMAKE_BUILD_TYPE=Release -DBB_BUILD_BENCHMARKS=ON
+make bb_runtime_fd_bench
+```
+
+See [Runtime Benchmarks](runtime/benchmarks.md).
+
 ---
 
 # Minimal HTTP Server

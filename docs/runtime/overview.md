@@ -213,20 +213,11 @@ The cost of an operation therefore does not grow with the number of watched
 descriptors. This matters for a server holding thousands of connections, where
 every response cancels and re-arms a watcher.
 
-`modules/runtime/bench/fd_lookup_bench.c` measures this. It is off by default
-and meant for a Release build:
-
-```sh
-cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DBB_BUILD_BENCHMARKS=ON
-cmake --build build-rel --target bb_runtime_fd_bench
-build-rel/bench/bb_runtime_fd_bench          # or: bb_runtime_fd_bench 2000 8000
-```
-
-It prints per-operation costs at several descriptor counts; flat rows mean
-constant-time lookup. (Event dispatch still costs more per event as many
-descriptors become ready at once: on Linux the epoll backend deliberately
-collects the whole ready set each tick so that low-numbered descriptors cannot
-starve the others. That is a fairness choice, not a lookup cost.)
+`modules/runtime/bench/fd_lookup_bench.c` measures this, and a CI job fails if
+any of these operations starts to depend on the number of descriptors. It is off
+by default (`-DBB_BUILD_BENCHMARKS=ON`, Release build). See
+[Runtime Benchmarks](benchmarks.md) for what it measures, how to run it, and how
+the check works.
 
 ---
 

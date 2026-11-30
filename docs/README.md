@@ -52,6 +52,7 @@ Blue-Bird is a modular backend and web framework written in C, focused on:
 # Runtime Module
 
 - [Runtime Overview](runtime/overview.md)
+- [Runtime Benchmarks](runtime/benchmarks.md)
 
 ---
 
