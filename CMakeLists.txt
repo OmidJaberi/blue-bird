@@ -81,6 +81,12 @@ if(BUILD_TESTS)
 endif()
 
 # Modules
+# The benchmarks' scaling check is registered as a CTest test, so testing has to
+# be enabled even when BUILD_TESTS is off (a lean benchmark-only configuration).
+if(BB_BUILD_BENCHMARKS)
+    enable_testing()
+endif()
+
 add_subdirectory(modules/error)
 add_subdirectory(modules/utils)
 add_subdirectory(modules/runtime)

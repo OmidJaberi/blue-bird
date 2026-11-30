@@ -455,6 +455,99 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Descriptor-bookkeeping benchmark (modules/runtime/bench, docs/runtime/benchmarks.md).
+  #
+  # Gated on *scaling*, not speed: it fails if the per-operation cost of
+  # registering, dispatching, re-arming or cancelling a watcher grows with the
+  # number of watched descriptors -- what an accidental O(n) scan does, and
+  # exactly the kind of regression the functional tests cannot see. Absolute
+  # timings are printed for the log but never compared: shared runners are far
+  # too noisy for a requests-per-second style threshold. Linux exercises the
+  # epoll backend and macOS the kqueue one. A failure is retried once so a single
+  # noisy-neighbour spike does not turn the job red.
+  benchmarks:
+    name: Benchmarks / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux / GCC (epoll)
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+
+          - name: macOS / Clang (kqueue)
+            os: macos-latest
+            cc: clang
+            cxx: clang++
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Only the runtime library and the benchmark are built: no tests, no
+      # examples, no SQLite, so there is nothing to install. Release because
+      # unoptimised or sanitizer builds distort the timings.
+      - name: Configure
+        run: >
+          cmake -B build -S .
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=${{ matrix.cc }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DBB_BUILD_BENCHMARKS=ON
+          -DBUILD_TESTS=OFF
+          -DBUILD_EXAMPLES=OFF
+          -DBUILD_TOOLS=OFF
+          -DBB_WITH_SQLITE=OFF
+          -DBB_ENABLE_SANITIZERS=OFF
+
+      - name: Build benchmark
+        run: cmake --build build --target bb_runtime_fd_bench --parallel
+
+      - name: Full table (informational)
+        run: ./build/bench/bb_runtime_fd_bench
+
+      - name: Scaling check
+        shell: bash
+        run: |
+          set -o pipefail
+          status=1
+          for attempt in 1 2; do
+            echo "::group::attempt $attempt"
+            if ./build/bench/bb_runtime_fd_bench --check 2>&1 | tee -a bench-result.txt; then
+              status=0
+            fi
+            echo "::endgroup::"
+            [ "$status" -eq 0 ] && break
+            echo "Scaling check failed; retrying once to rule out a noisy runner."
+          done
+
+          # A skip (too few file descriptors on this runner to compare sizes
+          # meaningfully) is not a failure, but it must not pass unnoticed.
+          if grep -q '^SKIP' bench-result.txt; then
+            echo "::warning title=Benchmark check skipped::$(grep '^SKIP' bench-result.txt | head -n 1)"
+          fi
+
+          {
+            echo "### Descriptor bookkeeping benchmark (${{ matrix.name }})"
+            echo '```'
+            cat bench-result.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$status"
+
+      - name: Upload benchmark output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results-${{ matrix.os }}
+          path: bench-result.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
   # Autobahn|Testsuite WebSocket conformance against bb-loadtest-server's /ws
   # echo endpoint, run against the ASan + UBSan build so it also exercises the
   # WebSocket code under the sanitizers (see tests/load/README.md).
