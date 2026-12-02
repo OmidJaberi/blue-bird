@@ -196,7 +196,7 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: ctest --build-config ${{ matrix.build_type }} --output-on-failure
+        run: ctest --build-config ${{ matrix.build_type }} --output-on-failure -j2
 
   # SQLite is optional (-DBB_WITH_SQLITE=OFF). This job installs no SQLite
   # development files at all, so it fails if anything still needs them.
@@ -218,7 +218,7 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: ctest --output-on-failure
+        run: ctest --output-on-failure -j2
 
   # PostgreSQL model backend against a real server (service container), on the
   # oldest and newest major versions we care about. The test skips itself when
@@ -268,7 +268,7 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: ctest --output-on-failure
+        run: ctest --output-on-failure -j2
 
       - name: Check the Postgres test really ran
         working-directory: build
@@ -381,7 +381,7 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: ctest --build-config Release --output-on-failure
+        run: ctest --build-config Release --output-on-failure -j2
 
       - name: Check the Postgres test really ran
         working-directory: build
