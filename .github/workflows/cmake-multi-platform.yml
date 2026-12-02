@@ -21,7 +21,6 @@ jobs:
             os: ubuntu-latest
             compiler: gcc
             cc: gcc
-            cxx: g++
             build_type: Debug
             sanitizers: OFF
 
@@ -29,7 +28,6 @@ jobs:
             os: ubuntu-latest
             compiler: gcc
             cc: gcc
-            cxx: g++
             build_type: Release
             sanitizers: OFF
 
@@ -37,7 +35,6 @@ jobs:
             os: ubuntu-latest
             compiler: clang
             cc: clang
-            cxx: clang++
             build_type: Debug
             sanitizers: OFF
 
@@ -45,7 +42,6 @@ jobs:
             os: ubuntu-latest
             compiler: clang
             cc: clang
-            cxx: clang++
             build_type: Debug
             sanitizers: ON
 
@@ -53,7 +49,6 @@ jobs:
             os: macos-latest
             compiler: clang
             cc: clang
-            cxx: clang++
             build_type: Debug
             sanitizers: OFF
 
@@ -96,9 +91,7 @@ jobs:
           cmake -B build -S .
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           -DCMAKE_C_COMPILER=${{ matrix.cc }}
-          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBB_ENABLE_SANITIZERS=${{ matrix.sanitizers }}
         env:
           CCACHE_DIR: ~/.ccache
@@ -127,9 +120,7 @@ jobs:
           cmake -B build -S .
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           -DCMAKE_C_COMPILER=${{ matrix.cc }}
-          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBB_ENABLE_SANITIZERS=${{ matrix.sanitizers }}
         env:
           CCACHE_DIR: ~/.ccache
@@ -196,11 +187,8 @@ jobs:
           -DCMAKE_POLICY_DEFAULT_CMP0141=NEW
           -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBB_ENABLE_SANITIZERS=OFF
           -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
-        env:
-          CCACHE_DIR: ${{ github.workspace }}\.ccache
 
       # ---------- Shared ----------
       - name: Build
@@ -384,7 +372,6 @@ jobs:
           -DCMAKE_POLICY_DEFAULT_CMP0141=NEW
           -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBB_ENABLE_SANITIZERS=OFF
           -DBB_WITH_POSTGRES=ON
           -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
@@ -428,7 +415,6 @@ jobs:
           - name: Release
             slug: release
             cc: gcc
-            cxx: g++
             build_type: Release
             sanitizers: OFF
             duration: 15s
@@ -436,7 +422,6 @@ jobs:
           - name: ASan + UBSan
             slug: asan
             cc: clang
-            cxx: clang++
             build_type: Debug
             sanitizers: ON
             duration: 10s
@@ -476,9 +461,7 @@ jobs:
           cmake -B build -S .
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           -DCMAKE_C_COMPILER=${{ matrix.cc }}
-          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBB_ENABLE_SANITIZERS=${{ matrix.sanitizers }}
         env:
           CCACHE_DIR: ~/.ccache
@@ -530,12 +513,10 @@ jobs:
           - name: Linux / GCC (epoll)
             os: ubuntu-latest
             cc: gcc
-            cxx: g++
 
           - name: macOS / Clang (kqueue)
             os: macos-latest
             cc: clang
-            cxx: clang++
 
     steps:
       - uses: actions/checkout@v4
@@ -569,9 +550,7 @@ jobs:
           cmake -B build -S .
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_C_COMPILER=${{ matrix.cc }}
-          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBB_BUILD_BENCHMARKS=ON
           -DBUILD_TESTS=OFF
           -DBUILD_EXAMPLES=OFF
@@ -661,9 +640,7 @@ jobs:
           cmake -B build -S .
           -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_C_COMPILER=clang
-          -DCMAKE_CXX_COMPILER=clang++
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBB_ENABLE_SANITIZERS=ON
         env:
           CCACHE_DIR: ~/.ccache
