@@ -81,7 +81,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libsqlite3-dev ccache
 
-      - name: Cache ccache
+      - name: Cache ccache (Linux)
         if: runner.os == 'Linux'
         uses: actions/cache@v4
         with:
@@ -104,7 +104,23 @@ jobs:
           CCACHE_DIR: ~/.ccache
 
       # ---------- macOS ----------
-      # sqlite3 ships with the macOS SDK, so no extra dependencies.
+      # sqlite3 ships with the macOS SDK, so we only install ccache.
+      - name: Install ccache (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: brew install ccache
+
+      - name: Cache ccache (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.build_type }}-${{ matrix.sanitizers }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.build_type }}-${{ matrix.sanitizers }}-
+
       - name: Configure (macOS)
         if: runner.os == 'macOS'
         run: >
@@ -112,7 +128,11 @@ jobs:
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           -DCMAKE_C_COMPILER=${{ matrix.cc }}
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBB_ENABLE_SANITIZERS=${{ matrix.sanitizers }}
+        env:
+          CCACHE_DIR: ~/.ccache
 
       # ---------- Windows ----------
       - name: Get vcpkg commit
@@ -145,7 +165,9 @@ jobs:
 
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
-        run: vcpkg install sqlite3:x64-windows pthreads:x64-windows
+        run: |
+          choco install ccache -y --no-progress
+          vcpkg install sqlite3:x64-windows pthreads:x64-windows
 
       - name: Save vcpkg binary cache
         if: runner.os == 'Windows' && steps.vcpkg-bincache.outputs.cache-hit != 'true'
@@ -154,14 +176,31 @@ jobs:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
           key: vcpkg-bin-${{ runner.os }}-${{ steps.vcpkg-commit.outputs.sha }}-sqlite3-pthreads
 
+      - name: Cache ccache (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.build_type }}-${{ matrix.sanitizers }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.build_type }}-${{ matrix.sanitizers }}-
+
+      # Embedded debug info (/Z7) is required for ccache to cache MSVC objects
+      # (external .pdb files cannot be cached by ccache).
       - name: Configure (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: >
           cmake -B build -S .
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DCMAKE_POLICY_DEFAULT_CMP0141=NEW
+          -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBB_ENABLE_SANITIZERS=OFF
           -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+        env:
+          CCACHE_DIR: ${{ github.workspace }}\.ccache
 
       # ---------- Shared ----------
       - name: Build
@@ -292,7 +331,9 @@ jobs:
             vcpkg-bin-${{ runner.os }}-
 
       - name: Install dependencies
-        run: vcpkg install sqlite3:x64-windows pthreads:x64-windows libpq:x64-windows
+        run: |
+          choco install ccache -y --no-progress
+          vcpkg install sqlite3:x64-windows pthreads:x64-windows libpq:x64-windows
 
       - name: Save vcpkg binary cache
         if: steps.vcpkg-bincache.outputs.cache-hit != 'true'
@@ -300,6 +341,14 @@ jobs:
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
           key: vcpkg-bin-${{ runner.os }}-${{ steps.vcpkg-commit.outputs.sha }}-sqlite3-pthreads-libpq
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-postgres-windows-${{ github.sha }}
+          restore-keys: |
+            ccache-postgres-windows-
 
       - name: Start PostgreSQL
         shell: pwsh
@@ -332,6 +381,10 @@ jobs:
         run: >
           cmake -B build -S .
           -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_POLICY_DEFAULT_CMP0141=NEW
+          -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBB_ENABLE_SANITIZERS=OFF
           -DBB_WITH_POSTGRES=ON
           -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
@@ -487,6 +540,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install ccache (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ccache
+
+      - name: Install ccache (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: brew install ccache
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-bench-${{ matrix.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-bench-${{ matrix.os }}-
+
       # Only the runtime library and the benchmark are built: no tests, no
       # examples, no SQLite, so there is nothing to install. Release because
       # unoptimised or sanitizer builds distort the timings.
@@ -496,15 +570,21 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_C_COMPILER=${{ matrix.cc }}
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBB_BUILD_BENCHMARKS=ON
           -DBUILD_TESTS=OFF
           -DBUILD_EXAMPLES=OFF
           -DBUILD_TOOLS=OFF
           -DBB_WITH_SQLITE=OFF
           -DBB_ENABLE_SANITIZERS=OFF
+        env:
+          CCACHE_DIR: ~/.ccache
 
       - name: Build benchmark
         run: cmake --build build --target bb_runtime_fd_bench --parallel
+        env:
+          CCACHE_DIR: ~/.ccache
 
       - name: Full table (informational)
         run: ./build/bench/bb_runtime_fd_bench
