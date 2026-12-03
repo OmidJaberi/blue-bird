@@ -19,3 +19,18 @@ build/
 *.exe
 *.out
 *~
+# CMake build and staging directories
+cmake-build-*/
+_build/
+stage/
+staging/
+
+# CPack generated package contents and archives
+_CPack_Packages/
+CPackConfig.cmake
+CPackSourceConfig.cmake
+/Blue-Bird-*.tar.gz
+/Blue-Bird-*.zip
+
+# Generated install/package manifests
+install_manifest*.txt

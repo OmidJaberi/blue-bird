@@ -6,6 +6,9 @@ project(
     LANGUAGES C
 )
 
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -14,7 +17,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(BUILD_TESTS "Build tests" ON)
 option(BUILD_EXAMPLES "Build examples" ON)
 option(BUILD_TOOLS "Build developer tools (codegen, migrate, etc.)" ON)
-option(BLUEBIRD_INSTALL "Install Blue-Bird" OFF)
+option(BLUEBIRD_INSTALL "Install Blue-Bird libraries, headers, and CMake package" OFF)
 
 option(BB_ENABLE_SANITIZERS "Enable sanitizers" OFF)
 option(BB_BUILD_BENCHMARKS "Build the micro-benchmarks (POSIX only; use a Release build)" OFF)
@@ -121,14 +124,86 @@ endif()
 
 # Examples
 
-# if(BLUEBIRD_INSTALL)
-#     install(
-#         FILES
-#             cmake/BlueBirdHelpers.cmake
-#         DESTINATION
-#             lib/cmake/BlueBird
-#     )
-# endif()
+if(BLUEBIRD_INSTALL)
+    set(BLUEBIRD_INSTALL_TARGETS
+        bluebird
+        bluebird_error
+        bluebird_utils
+        bluebird_runtime
+        bluebird_security
+        bluebird_template
+        bluebird_persist
+        bluebird_log
+        bluebird_web
+    )
+
+    # Give exported targets the stable, documented BlueBird::<module> names.
+    set_target_properties(bluebird PROPERTIES EXPORT_NAME bluebird)
+    foreach(_module error utils runtime security template persist log web)
+        set_target_properties(bluebird_${_module} PROPERTIES EXPORT_NAME ${_module})
+    endforeach()
+
+    foreach(_target IN LISTS BLUEBIRD_INSTALL_TARGETS)
+        get_target_property(_target_type ${_target} TYPE)
+        if(NOT _target_type STREQUAL "INTERFACE_LIBRARY")
+            install(TARGETS ${_target}
+                EXPORT BlueBirdTargets
+                ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+                LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+                RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+                INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+            )
+        else()
+            install(TARGETS ${_target} EXPORT BlueBirdTargets)
+        endif()
+    endforeach()
+
+    foreach(_module error utils runtime security template persist log web)
+        install(DIRECTORY "${PROJECT_SOURCE_DIR}/modules/${_module}/include/"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+            FILES_MATCHING PATTERN "*.h"
+        )
+    endforeach()
+
+    install(EXPORT BlueBirdTargets
+        FILE BlueBirdTargets.cmake
+        NAMESPACE BlueBird::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/BlueBird"
+    )
+
+    configure_package_config_file(
+        "${PROJECT_SOURCE_DIR}/cmake/BlueBirdConfig.cmake.in"
+        "${PROJECT_BINARY_DIR}/BlueBirdConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/BlueBird"
+    )
+    write_basic_package_version_file(
+        "${PROJECT_BINARY_DIR}/BlueBirdConfigVersion.cmake"
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        "${PROJECT_BINARY_DIR}/BlueBirdConfig.cmake"
+        "${PROJECT_BINARY_DIR}/BlueBirdConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/BlueBird"
+    )
+
+    # Ship the public project documentation with binary/source archive packages.
+    install(FILES README.md LICENSE DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+    install(DIRECTORY docs/ DESTINATION "${CMAKE_INSTALL_DOCDIR}/docs"
+        FILES_MATCHING PATTERN "*.md" PATTERN "*.svg"
+    )
+endif()
+
+include(InstallRequiredSystemLibraries)
+set(CPACK_PACKAGE_NAME "Blue-Bird")
+set(CPACK_PACKAGE_VENDOR "Omid Jaberi")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "A modular backend and web framework in C")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_FILE_NAME "Blue-Bird-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
+set(CPACK_RESOURCE_FILE_LICENSE "${PROJECT_SOURCE_DIR}/LICENSE")
+set(CPACK_GENERATOR "TGZ;ZIP")
+set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+include(CPack)
 
 if(BUILD_EXAMPLES)
     include("cmake/BlueBirdHelpers.cmake")

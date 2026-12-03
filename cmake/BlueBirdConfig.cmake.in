@@ -1,0 +1,22 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+if(WIN32)
+    find_dependency(PThreads4W REQUIRED)
+else()
+    find_dependency(Threads REQUIRED)
+endif()
+
+if(@BB_WITH_SQLITE@)
+    find_dependency(SQLite3 REQUIRED)
+endif()
+if(@BB_WITH_POSTGRES@)
+    find_dependency(PostgreSQL REQUIRED)
+endif()
+if(@BB_WITH_TLS@)
+    find_dependency(OpenSSL REQUIRED COMPONENTS SSL Crypto)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/BlueBirdTargets.cmake")
+check_required_components(BlueBird)

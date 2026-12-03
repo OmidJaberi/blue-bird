@@ -4,7 +4,8 @@ add_library(bluebird_error
 
 target_include_directories(bluebird_error
     PUBLIC
-        include
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 add_library(BlueBird::error ALIAS bluebird_error)
