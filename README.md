@@ -218,6 +218,18 @@ This builds:
 - examples
 - tests
 
+## Install and consume with CMake
+
+Installation rules are opt-in and disabled by default. Configure with `-DBLUEBIRD_INSTALL=ON` before building if you intend to install Blue-Bird:
+
+```bash
+cmake --install build --prefix "$HOME/.local"
+```
+
+A downstream CMake project can use `find_package(BlueBird CONFIG REQUIRED)` and
+link `BlueBird::bluebird`. For details, staged installs, module targets, and
+release archives, see [Installation & CMake Package](docs/installation.md).
+
 To also enable HTTPS/WSS support:
 
 ```bash

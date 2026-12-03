@@ -16,6 +16,7 @@ Blue-Bird is a modular backend and web framework written in C, focused on:
 
 ## Core Guides
 
+- [Installation & CMake Package](installation.md)
 - [Getting Started](getting-started.md)
 - [Architecture](architecture.md)
 - [Philosophy](philosophy.md)

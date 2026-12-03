@@ -46,6 +46,38 @@ See [Runtime Benchmarks](runtime/benchmarks.md).
 
 ---
 
+# Using an Installed Blue-Bird Package
+
+Blue-Bird installs its public headers, libraries, and CMake package by default.
+To install into a system prefix (or a staging directory), configure and build:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+cmake --install build --prefix /usr/local
+```
+
+To stage an installation without writing to the system, use a prefix:
+
+```bash
+cmake --install build --prefix "$PWD/stage"
+```
+
+A consuming CMake project can then use the exported umbrella target:
+
+```cmake
+find_package(BlueBird CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE BlueBird::bluebird)
+```
+
+Individual module targets are also exported as `BlueBird::web`,
+`BlueBird::persist`, `BlueBird::runtime`, `BlueBird::security`,
+`BlueBird::template`, `BlueBird::log`, `BlueBird::utils`, and
+`BlueBird::error`. See [Installation & CMake Package](installation.md) for
+package options, dependencies, and archive creation.
+
+---
+
 # Minimal HTTP Server
 
 ```c
