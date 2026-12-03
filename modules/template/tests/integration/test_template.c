@@ -77,7 +77,7 @@ static void test_nested_variable_render(void)
     BB_ASSERT(tpl != NULL);
 
     bb_json_t *user = OBJ(
-        KEY("name", TEXTV("BlueBird"))
+        KEY("name", TEXTV("Blue-Bird"))
     );
 
     bb_json_t *ctx = OBJ(
@@ -88,7 +88,7 @@ static void test_nested_variable_render(void)
     bb_template_render(tpl, ctx, &result);
 
     BB_ASSERT(result != NULL);
-    BB_ASSERT(strcmp(result, "User: BlueBird") == 0);
+    BB_ASSERT(strcmp(result, "User: Blue-Bird") == 0);
 
     free(result);
 
@@ -465,7 +465,7 @@ static void test_parent_context_lookup(void)
     );
 
     bb_json_t *ctx = OBJ(
-        KEY("site", TEXTV("BlueBird")),
+        KEY("site", TEXTV("Blue-Bird")),
         KEY("users", users)
     );
 
@@ -477,7 +477,7 @@ static void test_parent_context_lookup(void)
     BB_ASSERT(
         strcmp(
             result,
-            "Blue @ BlueBird\n"
+            "Blue @ Blue-Bird\n"
         ) == 0
     );
 
