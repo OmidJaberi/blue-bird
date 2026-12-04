@@ -227,8 +227,9 @@ cmake --install build --prefix "$HOME/.local"
 ```
 
 A downstream CMake project can use `find_package(BlueBird CONFIG REQUIRED)` and
-link `BlueBird::bluebird`. For details, staged installs, module targets, and
-release archives, see [Installation & CMake Package](docs/installation.md).
+link `BlueBird::bluebird`. The installation also includes `libbluebird.a` for
+direct GCC/linker use (`gcc code.c -lbluebird -o app`). For details, staged installs, module
+targets, and release archives, see [Installation & CMake Package](docs/installation.md).
 
 To also enable HTTPS/WSS support:
 

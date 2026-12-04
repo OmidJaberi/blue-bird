@@ -99,22 +99,148 @@ add_subdirectory(modules/persist)
 add_subdirectory(modules/log)
 add_subdirectory(modules/web)
 
+# The single-archive distribution is needed only for installation/package
+# builds. Keep ordinary development builds from compiling the module sources a
+# second time.
+if(BLUEBIRD_INSTALL)
 
-# Umbrella target
-add_library(bluebird INTERFACE)
+# Optional dependency targets are discovered inside their module directories.
+# Re-discover them here so they are visible to the top-level aggregate target
+# and its aggregate object libraries (directory-scoped imported targets created
+# by find_package() in a subdirectory are not visible to parent directories).
+if(BB_WITH_SQLITE)
+    find_package(SQLite3 REQUIRED)
+endif()
+if(BB_WITH_POSTGRES)
+    find_package(PostgreSQL REQUIRED)
+endif()
+if(BB_WITH_TLS)
+    find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
+endif()
 
-target_link_libraries(bluebird INTERFACE
-    bluebird_web
-    bluebird_persist
-    bluebird_utils
-    bluebird_log
+# Aggregate static library
+#
+# The module libraries remain independently linkable. In addition, build a
+# single archive containing every module object so non-CMake consumers can
+# simply use -lbluebird. We compile a second set of module objects with the
+# same target-level compile requirements as the modular libraries; nesting
+# .a files inside another .a would not work with ordinary linkers.
+function(bluebird_add_aggregate_objects module)
+    get_target_property(_module_sources ${module} SOURCES)
+    get_target_property(_module_source_dir ${module} SOURCE_DIR)
+    if(NOT _module_sources)
+        message(FATAL_ERROR "Blue-Bird module ${module} has no sources")
+    endif()
+
+    # SOURCES retains the relative paths originally passed to add_library().
+    # The aggregate object target is created from the top-level directory, so
+    # make those paths absolute (including paths inside source generator
+    # expressions such as the optional TLS/stub selection).
+    set(_aggregate_sources)
+    foreach(_source IN LISTS _module_sources)
+        if(NOT IS_ABSOLUTE "${_source}")
+            string(REPLACE "src/" "${_module_source_dir}/src/" _source "${_source}")
+        endif()
+        list(APPEND _aggregate_sources "${_source}")
+    endforeach()
+
+    set(_objects_target "${module}_aggregate_objects")
+    add_library(${_objects_target} OBJECT ${_aggregate_sources})
+    set_target_properties(${_objects_target} PROPERTIES
+        POSITION_INDEPENDENT_CODE ON)
+
+    foreach(_property IN ITEMS
+            INCLUDE_DIRECTORIES
+            SYSTEM_INCLUDE_DIRECTORIES
+            COMPILE_DEFINITIONS
+            COMPILE_OPTIONS
+            COMPILE_FEATURES
+            POSITION_INDEPENDENT_CODE
+            C_STANDARD
+            C_STANDARD_REQUIRED
+            C_EXTENSIONS
+            MSVC_RUNTIME_LIBRARY)
+        get_target_property(_value ${module} ${_property})
+        if(_value)
+            set_target_properties(${_objects_target} PROPERTIES
+                ${_property} "${_value}")
+        endif()
+    endforeach()
+
+    # Reapply the module's direct dependencies so their usage requirements
+    # (notably optional backend headers and platform settings) are available
+    # while compiling the aggregate objects.
+    get_target_property(_module_links ${module} LINK_LIBRARIES)
+    if(_module_links)
+        target_link_libraries(${_objects_target} PRIVATE ${_module_links})
+    endif()
+endfunction()
+
+set(BLUEBIRD_MODULES
     bluebird_error
+    bluebird_utils
     bluebird_runtime
-    bluebird_template
     bluebird_security
+    bluebird_template
+    bluebird_persist
+    bluebird_log
+    bluebird_web
 )
 
+set(BLUEBIRD_AGGREGATE_OBJECTS)
+foreach(_module IN LISTS BLUEBIRD_MODULES)
+    bluebird_add_aggregate_objects(${_module})
+    list(APPEND BLUEBIRD_AGGREGATE_OBJECTS
+        $<TARGET_OBJECTS:${_module}_aggregate_objects>)
+endforeach()
+
+add_library(bluebird STATIC ${BLUEBIRD_AGGREGATE_OBJECTS})
+set_target_properties(bluebird PROPERTIES OUTPUT_NAME bluebird)
+
+# Expose all public module headers and compile requirements through the
+# aggregate target, without making consumers link the individual archives too.
+set_target_properties(bluebird PROPERTIES POSITION_INDEPENDENT_CODE ON)
+foreach(_module IN LISTS BLUEBIRD_MODULES)
+    get_target_property(_module_includes ${_module} INTERFACE_INCLUDE_DIRECTORIES)
+    if(_module_includes)
+        target_include_directories(bluebird PUBLIC ${_module_includes})
+    endif()
+
+    get_target_property(_module_definitions ${_module} INTERFACE_COMPILE_DEFINITIONS)
+    if(_module_definitions)
+        target_compile_definitions(bluebird PUBLIC ${_module_definitions})
+    endif()
+
+    get_target_property(_module_compile_options ${_module} INTERFACE_COMPILE_OPTIONS)
+    if(_module_compile_options)
+        target_compile_options(bluebird PUBLIC ${_module_compile_options})
+    endif()
+
+    get_target_property(_module_compile_features ${_module} INTERFACE_COMPILE_FEATURES)
+    if(_module_compile_features)
+        target_compile_features(bluebird PUBLIC ${_module_compile_features})
+    endif()
+endforeach()
+
+# The aggregate archive contains Blue-Bird objects, but system libraries are
+# still separate link dependencies for consumers.
+target_link_libraries(bluebird PUBLIC ${BLUEBIRD_THREADS_TARGET})
+if(WIN32)
+    target_link_libraries(bluebird PUBLIC ws2_32)
+endif()
+if(BB_WITH_SQLITE)
+    target_link_libraries(bluebird PUBLIC SQLite::SQLite3)
+endif()
+if(BB_WITH_POSTGRES)
+    target_link_libraries(bluebird PUBLIC PostgreSQL::PostgreSQL)
+endif()
+if(BB_WITH_TLS)
+    target_link_libraries(bluebird PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
 add_library(BlueBird::bluebird ALIAS bluebird)
+
+endif() # BLUEBIRD_INSTALL
 
 # Developer tools (bb-codegen, bb-migrate, etc.)
 if(BUILD_TOOLS)

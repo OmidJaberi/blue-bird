@@ -64,6 +64,29 @@ subset using `BlueBird::web`, `BlueBird::persist`, `BlueBird::runtime`,
 `BlueBird::security`, `BlueBird::template`, `BlueBird::log`,
 `BlueBird::utils`, or `BlueBird::error`.
 
+## Consume directly with GCC or another linker driver
+
+The installation also provides a physical aggregate static archive,
+`libbluebird.a`, containing the object files from every Blue-Bird module.
+This lets non-CMake consumers link the complete framework without listing
+individual Blue-Bird modules:
+
+```bash
+gcc code.c -lbluebird -o app
+```
+
+The command assumes the installation library directory is in the compiler's
+standard search path. Add `-L/path/to/lib` when it is not. Add external
+libraries when your application uses the corresponding optional backend or
+feature: for example, `-lsqlite3` for SQLite persistence, `-lpq` for PostgreSQL,
+and `-lssl -lcrypto` for TLS. These system dependencies are not bundled into
+the Blue-Bird archive. `-pthread` may also be needed on platforms where the
+thread library is not provided by the C runtime.
+
+The modular archives remain available for consumers that want to link only
+selected modules; with static libraries, put source/object files before the
+libraries that resolve their symbols.
+
 ## Optional build features and dependencies
 
 The package records the features selected when Blue-Bird itself was built.
