@@ -99,6 +99,22 @@ add_subdirectory(modules/persist)
 add_subdirectory(modules/log)
 add_subdirectory(modules/web)
 
+# Umbrella target for in-tree consumers. Keep this target available in every
+# configuration so examples and downstream add_subdirectory() users always
+# inherit the public include directories and module dependencies.
+add_library(bluebird INTERFACE)
+target_link_libraries(bluebird INTERFACE
+    bluebird_web
+    bluebird_persist
+    bluebird_utils
+    bluebird_log
+    bluebird_error
+    bluebird_runtime
+    bluebird_template
+    bluebird_security
+)
+add_library(BlueBird::bluebird ALIAS bluebird)
+
 # The single-archive distribution is needed only for installation/package
 # builds. Keep ordinary development builds from compiling the module sources a
 # second time.
@@ -194,51 +210,49 @@ foreach(_module IN LISTS BLUEBIRD_MODULES)
         $<TARGET_OBJECTS:${_module}_aggregate_objects>)
 endforeach()
 
-add_library(bluebird STATIC ${BLUEBIRD_AGGREGATE_OBJECTS})
-set_target_properties(bluebird PROPERTIES OUTPUT_NAME bluebird)
+add_library(bluebird_aggregate STATIC ${BLUEBIRD_AGGREGATE_OBJECTS})
+set_target_properties(bluebird_aggregate PROPERTIES OUTPUT_NAME bluebird)
 
 # Expose all public module headers and compile requirements through the
 # aggregate target, without making consumers link the individual archives too.
-set_target_properties(bluebird PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(bluebird_aggregate PROPERTIES POSITION_INDEPENDENT_CODE ON)
 foreach(_module IN LISTS BLUEBIRD_MODULES)
     get_target_property(_module_includes ${_module} INTERFACE_INCLUDE_DIRECTORIES)
     if(_module_includes)
-        target_include_directories(bluebird PUBLIC ${_module_includes})
+        target_include_directories(bluebird_aggregate PUBLIC ${_module_includes})
     endif()
 
     get_target_property(_module_definitions ${_module} INTERFACE_COMPILE_DEFINITIONS)
     if(_module_definitions)
-        target_compile_definitions(bluebird PUBLIC ${_module_definitions})
+        target_compile_definitions(bluebird_aggregate PUBLIC ${_module_definitions})
     endif()
 
     get_target_property(_module_compile_options ${_module} INTERFACE_COMPILE_OPTIONS)
     if(_module_compile_options)
-        target_compile_options(bluebird PUBLIC ${_module_compile_options})
+        target_compile_options(bluebird_aggregate PUBLIC ${_module_compile_options})
     endif()
 
     get_target_property(_module_compile_features ${_module} INTERFACE_COMPILE_FEATURES)
     if(_module_compile_features)
-        target_compile_features(bluebird PUBLIC ${_module_compile_features})
+        target_compile_features(bluebird_aggregate PUBLIC ${_module_compile_features})
     endif()
 endforeach()
 
 # The aggregate archive contains Blue-Bird objects, but system libraries are
 # still separate link dependencies for consumers.
-target_link_libraries(bluebird PUBLIC ${BLUEBIRD_THREADS_TARGET})
+target_link_libraries(bluebird_aggregate PUBLIC ${BLUEBIRD_THREADS_TARGET})
 if(WIN32)
-    target_link_libraries(bluebird PUBLIC ws2_32)
+    target_link_libraries(bluebird_aggregate PUBLIC ws2_32)
 endif()
 if(BB_WITH_SQLITE)
-    target_link_libraries(bluebird PUBLIC SQLite::SQLite3)
+    target_link_libraries(bluebird_aggregate PUBLIC SQLite::SQLite3)
 endif()
 if(BB_WITH_POSTGRES)
-    target_link_libraries(bluebird PUBLIC PostgreSQL::PostgreSQL)
+    target_link_libraries(bluebird_aggregate PUBLIC PostgreSQL::PostgreSQL)
 endif()
 if(BB_WITH_TLS)
-    target_link_libraries(bluebird PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    target_link_libraries(bluebird_aggregate PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 endif()
-
-add_library(BlueBird::bluebird ALIAS bluebird)
 
 endif() # BLUEBIRD_INSTALL
 
@@ -252,7 +266,7 @@ endif()
 
 if(BLUEBIRD_INSTALL)
     set(BLUEBIRD_INSTALL_TARGETS
-        bluebird
+        bluebird_aggregate
         bluebird_error
         bluebird_utils
         bluebird_runtime
@@ -264,7 +278,7 @@ if(BLUEBIRD_INSTALL)
     )
 
     # Give exported targets the stable, documented BlueBird::<module> names.
-    set_target_properties(bluebird PROPERTIES EXPORT_NAME bluebird)
+    set_target_properties(bluebird_aggregate PROPERTIES EXPORT_NAME bluebird)
     foreach(_module error utils runtime security template persist log web)
         set_target_properties(bluebird_${_module} PROPERTIES EXPORT_NAME ${_module})
     endforeach()
