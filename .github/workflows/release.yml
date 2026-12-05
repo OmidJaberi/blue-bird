@@ -1,0 +1,180 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to package (for example v0.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-tag:
+    name: Validate release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Check tag against project version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n '/^project(/,/^[)]/s/^[[:space:]]*VERSION[[:space:]]\+\([0-9][^[:space:]]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          if [[ -z "$version" ]]; then
+            echo "Could not read PROJECT_VERSION from the root CMakeLists.txt" >&2
+            exit 1
+          fi
+
+          tag="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            tag="${{ inputs.tag }}"
+          fi
+
+          if [[ "$tag" != "v$version" ]]; then
+            echo "Release tag '$tag' does not match CMake project version '$version'." >&2
+            exit 1
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "Tag '$tag' does not exist in this repository." >&2
+            exit 1
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Package / ${{ matrix.platform }}
+    needs: validate-tag
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux
+            os: ubuntu-latest
+            generator: TGZ
+          - platform: macOS
+            os: macos-latest
+            generator: TGZ
+          - platform: Windows
+            os: windows-latest
+            generator: ZIP
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-tag.outputs.tag }}
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install sqlite3:x64-windows pthreads:x64-windows
+
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DBLUEBIRD_INSTALL=ON
+          -DBUILD_TESTS=ON
+          -DBUILD_EXAMPLES=OFF
+          -DBUILD_TOOLS=OFF
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 2
+
+      - name: Run test suite
+        run: ctest --test-dir build --build-config Release --output-on-failure -j2
+
+      - name: Install to staging prefix
+        run: cmake --install build --config Release --prefix "${{ runner.temp }}/bluebird-stage"
+
+      - name: Configure installed-package consumer
+        run: >
+          cmake -S tests/package-consumer -B package-consumer-build
+          -DCMAKE_PREFIX_PATH="${{ runner.temp }}/bluebird-stage"
+
+      - name: Build installed-package consumer
+        run: cmake --build package-consumer-build --config Release --parallel 2
+
+      - name: Test installed-package consumer
+        run: ctest --test-dir package-consumer-build --build-config Release --output-on-failure
+
+      - name: Create release archive
+        run: cpack --config build/CPackConfig.cmake -C Release -G ${{ matrix.generator }} -B dist
+
+      - name: Upload platform package
+        uses: actions/upload-artifact@v4
+        with:
+          name: blue-bird-${{ matrix.platform }}-${{ runner.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate-tag, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download platform packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: blue-bird-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          packages = sorted(path for path in Path("dist").glob("*") if path.is_file())
+          if not packages:
+              raise SystemExit("No platform release archives were downloaded")
+
+          lines = []
+          for package in packages:
+              digest = hashlib.sha256(package.read_bytes()).hexdigest()
+              lines.append(f"{digest}  {package.name}")
+          (Path("dist") / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n")
+          PY
+
+      - name: List release assets
+        run: ls -lah dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.validate-tag.outputs.tag }}
+          name: Blue-Bird ${{ needs.validate-tag.outputs.tag }}
+          generate_release_notes: true
+          prerelease: ${{ contains(needs.validate-tag.outputs.tag, '-') }}
+          files: dist/*
