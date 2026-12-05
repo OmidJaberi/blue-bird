@@ -1,5 +1,10 @@
 # bb-loadtest-server
 
+This harness is part of the project's broader
+[Performance & Load Testing guide](../../docs/performance.md), which also
+covers the runtime descriptor benchmark and where to find CI results.
+
+
 Lives in `tests/load/` (built with `BUILD_TESTS`). A small server with fixed behaviour, used by the load-test and leak-check CI jobs
 (`wrk`, Autobahn, Valgrind/ASan runs under load).
 

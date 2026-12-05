@@ -264,6 +264,10 @@ build-rel/bench/bb_runtime_fd_bench --check
 
 See [docs/runtime/benchmarks.md](docs/runtime/benchmarks.md).
 
+For the complete overview of runtime benchmarks, HTTP load tests, WebSocket
+conformance checks, and memory diagnostics, see
+[Performance & Load Testing](docs/performance.md).
+
 ---
 
 # Design Philosophy
