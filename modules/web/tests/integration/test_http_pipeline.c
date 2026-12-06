@@ -1,6 +1,7 @@
 #include "blue-bird/web/server.h"
 #include "blue-bird/web/client.h"
 #include "blue-bird/utils/platform.h"
+#include "server_internal.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -10,12 +11,30 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
 
 bb_runtime_t *server_runtime = NULL;
+static bb_server_t *http_test_server = NULL;
+static int http_test_port = 0;
+
+#if defined(_MSC_VER)
+#define BB_TEST_THREAD_LOCAL __declspec(thread)
+#else
+#define BB_TEST_THREAD_LOCAL _Thread_local
+#endif
+
+/* Each calling thread gets its own URL buffer: tests issue requests concurrently. */
+static char *test_url(const char *path)
+{
+    static BB_TEST_THREAD_LOCAL char url[4096];
+    int n = snprintf(url, sizeof(url), "http://127.0.0.1:%d%s", http_test_port, path);
+    BB_ASSERT(n >= 0 && (size_t)n < sizeof(url));
+    return url;
+}
 
 bb_error_t root_handler(bb_request_t *req, bb_response_t *res)
 {
@@ -169,7 +188,7 @@ bb_error_t fail_post_middleware(bb_request_t *req, bb_response_t *res)
 
 /* ---- pre-middleware, non-GET routes and status/header round trips ---- */
 
-static volatile int counted_handler_calls = 0;
+static atomic_int counted_handler_calls = ATOMIC_VAR_INIT(0);
 
 /* Tags every response so tests can see which pre-middleware ran, and in what order. */
 bb_error_t pre_trace_a(bb_request_t *req, bb_response_t *res)
@@ -202,7 +221,7 @@ bb_error_t pre_trace_b_and_gate(bb_request_t *req, bb_response_t *res)
 bb_error_t counted_handler(bb_request_t *req, bb_response_t *res)
 {
     (void) req;
-    counted_handler_calls++;
+    atomic_fetch_add_explicit(&counted_handler_calls, 1, memory_order_relaxed);
     bb_response_set_header(res, "Content-Type", "text/plain");
     bb_response_set_body(res, "counted");
     return BB_SUCCESS();
@@ -291,45 +310,66 @@ bb_error_t lying_framing_handler(bb_request_t *req, bb_response_t *res)
     return BB_SUCCESS();
 }
 
-void *server(void* arg)
+static int configure_http_test_server(void)
 {
-    (void) arg;
     server_runtime = bb_runtime_create();
+    if (!server_runtime)
+        return -1;
 
-    bb_server_t *server = bb_server_create_on_runtime(server_runtime, 8080);
+    /* Port zero asks the OS for an unused ephemeral port. */
+    http_test_server = bb_server_create_on_runtime(server_runtime, 0);
+    if (!http_test_server)
+        return -1;
 
-    bb_server_add_route(server, "GET", "/", root_handler);
-    bb_server_add_route(server, "GET", "/param/:name", request_param_handler);
-    bb_server_add_route(server, "GET", "/param/:param_1/:param_2", multi_request_param_handler);
-    bb_server_add_route(server, "GET", "/q_param", request_query_param_handler);
-    bb_server_add_route(server, "GET", "/q_param/multi", request_multi_query_param_handler);
-    bb_server_add_route(server, "GET", "/body", request_body_handler);
-    bb_server_add_route(server, "GET", "/large_response", large_response_handler);
-    bb_server_add_route(server, "GET", "/reflect", reflect_value_handler);
-    bb_server_add_route(server, "GET", "/reflect_name", reflect_name_handler);
-    bb_server_add_route(server, "GET", "/fail/explicit_404", fail_explicit_404_handler);
-    bb_server_add_route(server, "GET", "/fail/explicit_500", fail_explicit_500_handler);
-    bb_server_add_route(server, "GET", "/fail/no_status", fail_no_status_handler);
-    bb_server_add_route(server, "GET", "/counted", counted_handler);
-    bb_server_add_route(server, "POST", "/echo", echo_method_handler);
-    bb_server_add_route(server, "PUT", "/echo", echo_method_handler);
-    bb_server_add_route(server, "DELETE", "/echo", echo_method_handler);
-    bb_server_add_route(server, "GET", "/status/:code", status_handler);
-    bb_server_add_route(server, "GET", "/header", header_echo_handler);
-    bb_server_add_route(server, "GET", "/prec/static", prec_static_handler);
-    bb_server_add_route(server, "GET", "/prec/:id", prec_param_handler);
-    bb_server_add_route(server, "GET", "/prec2/:id", prec_param_handler);
-    bb_server_add_route(server, "GET", "/prec2/static", prec_static_handler);
-    bb_server_add_route(server, "GET", "/lying_framing", lying_framing_handler);
-    bb_server_use_pre_middleware(server, pre_trace_a);
-    bb_server_use_pre_middleware(server, pre_trace_b_and_gate);
-    bb_server_use_post_middleware(server, fail_post_middleware);
-    bb_server_start(server);
+    bb_server_add_route(http_test_server, "GET", "/", root_handler);
+    bb_server_add_route(http_test_server, "GET", "/param/:name", request_param_handler);
+    bb_server_add_route(http_test_server, "GET", "/param/:param_1/:param_2", multi_request_param_handler);
+    bb_server_add_route(http_test_server, "GET", "/q_param", request_query_param_handler);
+    bb_server_add_route(http_test_server, "GET", "/q_param/multi", request_multi_query_param_handler);
+    bb_server_add_route(http_test_server, "GET", "/body", request_body_handler);
+    bb_server_add_route(http_test_server, "GET", "/large_response", large_response_handler);
+    bb_server_add_route(http_test_server, "GET", "/reflect", reflect_value_handler);
+    bb_server_add_route(http_test_server, "GET", "/reflect_name", reflect_name_handler);
+    bb_server_add_route(http_test_server, "GET", "/fail/explicit_404", fail_explicit_404_handler);
+    bb_server_add_route(http_test_server, "GET", "/fail/explicit_500", fail_explicit_500_handler);
+    bb_server_add_route(http_test_server, "GET", "/fail/no_status", fail_no_status_handler);
+    bb_server_add_route(http_test_server, "GET", "/counted", counted_handler);
+    bb_server_add_route(http_test_server, "POST", "/echo", echo_method_handler);
+    bb_server_add_route(http_test_server, "PUT", "/echo", echo_method_handler);
+    bb_server_add_route(http_test_server, "DELETE", "/echo", echo_method_handler);
+    bb_server_add_route(http_test_server, "GET", "/status/:code", status_handler);
+    bb_server_add_route(http_test_server, "GET", "/header", header_echo_handler);
+    bb_server_add_route(http_test_server, "GET", "/prec/static", prec_static_handler);
+    bb_server_add_route(http_test_server, "GET", "/prec/:id", prec_param_handler);
+    bb_server_add_route(http_test_server, "GET", "/prec2/:id", prec_param_handler);
+    bb_server_add_route(http_test_server, "GET", "/prec2/static", prec_static_handler);
+    bb_server_add_route(http_test_server, "GET", "/lying_framing", lying_framing_handler);
+    bb_server_use_pre_middleware(http_test_server, pre_trace_a);
+    bb_server_use_pre_middleware(http_test_server, pre_trace_b_and_gate);
+    bb_server_use_post_middleware(http_test_server, fail_post_middleware);
+    bb_error_t start_err = bb_server_start(http_test_server);
+    if (BB_FAILED(start_err))
+        return -1;
 
+    struct sockaddr_in bound_addr;
+#if defined(_WIN32)
+    int bound_addr_len = (int)sizeof(bound_addr);
+#else
+    socklen_t bound_addr_len = (socklen_t)sizeof(bound_addr);
+#endif
+    memset(&bound_addr, 0, sizeof(bound_addr));
+    if (getsockname(http_test_server->async_conn->connection->fd,
+                    (struct sockaddr *)&bound_addr, &bound_addr_len) != 0)
+        return -1;
+
+    http_test_port = (int)ntohs(bound_addr.sin_port);
+    return http_test_port > 0 ? 0 : -1;
+}
+
+static void *server(void *arg)
+{
+    (void)arg;
     bb_runtime_run(server_runtime);
-
-    bb_server_destroy(server);
-    bb_runtime_destroy(server_runtime);
     return NULL;
 }
 
@@ -344,7 +384,7 @@ void *concurrent_client(void *arg)
         bb_response_t *res = bb_client_get_response(client);
 
         bb_request_set_method(req, "GET");
-        bb_request_set_url(req, "http://127.0.0.1:8080/");
+        bb_request_set_url(req, test_url("/"));
         bb_request_set_body(req, "");
 
         bb_error_t err = bb_client_execute(client);
@@ -367,7 +407,7 @@ void test_root_req(void)
     bb_response_t *res = bb_client_get_response(client);
 
     /* ---- build request ---- */
-    char *url = "http://127.0.0.1:8080/";
+    char *url = test_url("/");
     char *body = "";
 
     bb_request_set_method(req, "GET");
@@ -393,7 +433,7 @@ void test_missing_path_req(void)
     bb_response_t *res = bb_client_get_response(client);
 
     /* ---- build request ---- */
-    char *url = "http://127.0.0.1:8080/missing_path";
+    char *url = test_url("/missing_path");
     char *body = "";
 
     bb_request_set_method(req, "GET");
@@ -418,7 +458,7 @@ void test_param_req(void)
     bb_response_t *res = bb_client_get_response(client);
 
     /* ---- build request ---- */
-    char *url = "http://127.0.0.1:8080/param/my_name";
+    char *url = test_url("/param/my_name");
     char *body = "";
 
     bb_request_set_method(req, "GET");
@@ -444,7 +484,7 @@ void test_multi_param_req(void)
     bb_response_t *res = bb_client_get_response(client);
 
     /* ---- build request ---- */
-    char *url = "http://127.0.0.1:8080/param/hello/good_bye";
+    char *url = test_url("/param/hello/good_bye");
     char *body = "";
 
     bb_request_set_method(req, "GET");
@@ -469,7 +509,7 @@ void test_missing_param(void)
     bb_request_t *req = bb_client_get_request(client);
     bb_response_t *res = bb_client_get_response(client);
 
-    char *url = "http://127.0.0.1:8080/param/";
+    char *url = test_url("/param/");
     bb_request_set_method(req, "GET");
     bb_request_set_url(req, url);
     bb_request_set_body(req, "");
@@ -497,7 +537,9 @@ void test_max_length_param(void)
     long_name[sizeof(long_name)-1] = '\0';
 
     char url[6000];
-    snprintf(url, sizeof(url), "http://127.0.0.1:8080/param/%s", long_name);
+    snprintf(url, sizeof(url), "%s", test_url("/param/"));
+    size_t url_len = strlen(url);
+    snprintf(url + url_len, sizeof(url) - url_len, "%s", long_name);
 
     bb_request_set_method(req, "GET");
     bb_request_set_url(req, url);
@@ -530,7 +572,9 @@ void test_over_sized_param(void)
     long_name[sizeof(long_name)-1] = '\0';
 
     char url[6000];
-    snprintf(url, sizeof(url), "http://127.0.0.1:8080/param/%s", long_name);
+    snprintf(url, sizeof(url), "%s", test_url("/param/"));
+    size_t url_len = strlen(url);
+    snprintf(url + url_len, sizeof(url) - url_len, "%s", long_name);
 
     bb_request_set_method(req, "GET");
     bb_request_set_url(req, url);
@@ -554,7 +598,7 @@ void test_query_param_req(void)
     bb_response_t *res = bb_client_get_response(client);
 
     /* ---- build request ---- */
-    char *url = "http://127.0.0.1:8080/q_param?val=blue-bird";
+    char *url = test_url("/q_param?val=blue-bird");
     char *body = "";
 
     bb_request_set_method(req, "GET");
@@ -579,7 +623,7 @@ void test_encoded_query_param(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/q_param?val=blue%20bird%21");
+    bb_request_set_url(req, test_url("/q_param?val=blue%20bird%21"));
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -600,7 +644,7 @@ void test_multi_query_param_req(void)
     bb_response_t *res = bb_client_get_response(client);
 
     /* ---- build request ---- */
-    char *url = "http://127.0.0.1:8080/q_param/multi?val_2=bird&val_1=blue";
+    char *url = test_url("/q_param/multi?val_2=bird&val_1=blue");
     char *body = "";
 
     bb_request_set_method(req, "GET");
@@ -625,7 +669,7 @@ void test_too_many_query_params(void)
     bb_response_t *res = bb_client_get_response(client);
 
     char big_query[2048];
-    strcpy(big_query, "http://127.0.0.1:8080/q_param?");
+    snprintf(big_query, sizeof(big_query), "%s", test_url("/q_param?"));
     for (int i = 0; i < 100; i++) {
         char frag[50];
         snprintf(frag, sizeof(frag), "val%d=%d&", i, i);
@@ -675,11 +719,11 @@ void test_handler_error_with_explicit_status(void)
 
     char body[256];
 
-    BB_ASSERT(get_status_and_body("http://127.0.0.1:8080/fail/explicit_404", NULL, NULL, body, sizeof(body)) == 404);
+    BB_ASSERT(get_status_and_body(test_url("/fail/explicit_404"), NULL, NULL, body, sizeof(body)) == 404);
     BB_ASSERT(strcmp(body, "gone") == 0);
     BB_ASSERT(strstr(body, "internal-detail") == NULL);
 
-    BB_ASSERT(get_status_and_body("http://127.0.0.1:8080/fail/explicit_500", NULL, NULL, body, sizeof(body)) == 500);
+    BB_ASSERT(get_status_and_body(test_url("/fail/explicit_500"), NULL, NULL, body, sizeof(body)) == 500);
     BB_ASSERT(strcmp(body, "oops") == 0);
     BB_ASSERT(strstr(body, "internal-detail") == NULL);
 }
@@ -690,7 +734,7 @@ void test_handler_error_without_status(void)
 
     char body[256];
 
-    BB_ASSERT(get_status_and_body("http://127.0.0.1:8080/fail/no_status", NULL, NULL, body, sizeof(body)) == 500);
+    BB_ASSERT(get_status_and_body(test_url("/fail/no_status"), NULL, NULL, body, sizeof(body)) == 500);
     BB_ASSERT(strcmp(body, "Internal Server Error") == 0);
     BB_ASSERT(strstr(body, "half-built") == NULL);   /* the partial response is replaced */
     BB_ASSERT(strstr(body, "secret-detail") == NULL); /* the error is logged, not sent */
@@ -703,15 +747,15 @@ void test_post_middleware_error(void)
     char body[256];
 
     /* without the trigger header the same route works */
-    BB_ASSERT(get_status_and_body("http://127.0.0.1:8080/", NULL, NULL, body, sizeof(body)) == 200);
+    BB_ASSERT(get_status_and_body(test_url("/"), NULL, NULL, body, sizeof(body)) == 200);
     BB_ASSERT(strcmp(body, "Hello, Blue-Bird :)") == 0);
 
-    BB_ASSERT(get_status_and_body("http://127.0.0.1:8080/", "X-Fail-Post", "1", body, sizeof(body)) == 500);
+    BB_ASSERT(get_status_and_body(test_url("/"), "X-Fail-Post", "1", body, sizeof(body)) == 500);
     BB_ASSERT(strcmp(body, "Internal Server Error") == 0);
     BB_ASSERT(strstr(body, "post-middleware-detail") == NULL);
 
     /* the server is fine afterwards */
-    BB_ASSERT(get_status_and_body("http://127.0.0.1:8080/", NULL, NULL, body, sizeof(body)) == 200);
+    BB_ASSERT(get_status_and_body(test_url("/"), NULL, NULL, body, sizeof(body)) == 200);
 }
 
 void test_missing_query_param_req(void)
@@ -723,7 +767,7 @@ void test_missing_query_param_req(void)
     bb_response_t *res = bb_client_get_response(client);
 
     /* ---- build request ---- */
-    char *url = "http://127.0.0.1:8080/q_param";
+    char *url = test_url("/q_param");
     char *body = "";
 
     bb_request_set_method(req, "GET");
@@ -747,7 +791,7 @@ void test_duplicate_query_param(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/q_param?val=blue&val=bird");
+    bb_request_set_url(req, test_url("/q_param?val=blue&val=bird"));
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -767,7 +811,7 @@ void test_empty_query_value(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/q_param?val=");
+    bb_request_set_url(req, test_url("/q_param?val="));
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -785,7 +829,7 @@ void test_invalid_query_format(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/q_paramval=blue-bird"); // missing '?'
+    bb_request_set_url(req, test_url("/q_paramval=blue-bird")); // missing '?'
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -804,7 +848,7 @@ void test_req_body(void)
     bb_response_t *res = bb_client_get_response(client);
 
     /* ---- build request ---- */
-    char *url = "http://127.0.0.1:8080/body";
+    char *url = test_url("/body");
     char *body = "BODY_CONTENT";
 
     bb_request_set_method(req, "GET");
@@ -830,7 +874,7 @@ void test_req_large_body(void)
     bb_response_t *res = bb_client_get_response(client);
 
     /* ---- build request ---- */
-    char *url = "http://127.0.0.1:8080/body";
+    char *url = test_url("/body");
     const int size = 1024 * 1024; // 1 MB
     char *body = malloc(size + 100);
     for (int i = 0; i < size; i++)
@@ -867,7 +911,7 @@ void test_large_response(void)
 
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/large_response");
+    bb_request_set_url(req, test_url("/large_response"));
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -887,7 +931,7 @@ void test_empty_body_req(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/body");
+    bb_request_set_url(req, test_url("/body"));
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -908,7 +952,7 @@ void test_encoded_body_req(void)
     bb_response_t *res = bb_client_get_response(client);
 
     /* ---- build request ---- */
-    char *url = "http://127.0.0.1:8080/body";
+    char *url = test_url("/body");
     char *body = "name=blue%20bird&msg=hello%21";
 
     bb_request_set_method(req, "GET");
@@ -936,7 +980,7 @@ void test_encoded_path_segment(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/param/%62%6C%75%65"); // "blue"
+    bb_request_set_url(req, test_url("/param/%62%6C%75%65")); // "blue"
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -956,7 +1000,7 @@ void test_invalid_body_encoding(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/body");
+    bb_request_set_url(req, test_url("/body"));
     bb_request_set_body(req, "name%GGbird"); // invalid percent encoding
 
     bb_request_set_header(req, "Content-Type", "application/x-www-form-urlencoded");
@@ -976,7 +1020,7 @@ void test_invalid_method(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "POST");
-    bb_request_set_url(req, "http://127.0.0.1:8080/");
+    bb_request_set_url(req, test_url("/"));
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -995,7 +1039,7 @@ void test_trailing_slash(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/param/my_name/");
+    bb_request_set_url(req, test_url("/param/my_name/"));
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -1014,7 +1058,7 @@ void test_invalid_url_chars(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/param/<script>");
+    bb_request_set_url(req, test_url("/param/<script>"));
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -1031,14 +1075,10 @@ void test_concurrent_clients(void)
     pthread_t threads[16];
 
     for (int i = 0; i < 16; i++)
-    {
-        pthread_create(&threads[i], NULL, concurrent_client, NULL);
-    }
+        BB_ASSERT(pthread_create(&threads[i], NULL, concurrent_client, NULL) == 0);
 
     for (int i = 0; i < 16; i++)
-    {
-        pthread_join(threads[i], NULL);
-    }
+        BB_ASSERT(pthread_join(threads[i], NULL) == 0);
 }
 
 void test_partial_request(void)
@@ -1050,7 +1090,7 @@ void test_partial_request(void)
     struct sockaddr_in addr;
 
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(8080);
+    addr.sin_port = htons((unsigned short)http_test_port);
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
 
     int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
@@ -1065,6 +1105,14 @@ void test_partial_request(void)
     bb_usleep(10000);
 
     send(fd, "\r\n", 2, MSG_NOSIGNAL);
+
+#ifdef _WIN32
+    DWORD recv_timeout_ms = 3000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&recv_timeout_ms, sizeof(recv_timeout_ms));
+#else
+    struct timeval recv_timeout = {.tv_sec = 3, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout, sizeof(recv_timeout));
+#endif
 
     char buffer[4096];
 
@@ -1083,11 +1131,11 @@ void test_partial_request(void)
 /* Raw-socket helpers for HTTP parser tests                            */
 /* ------------------------------------------------------------------ */
 
-/* True if the last failed recv() was our SO_RCVTIMEO expiring (as opposed to a reset). */
 /* Connects, or says why it could not: a bare assertion cannot tell a refused
  * connection from an exhausted descriptor table. */
 static void raw_connect_or_die(bb_socket_t fd, const struct sockaddr_in *addr)
 {
+    BB_ASSERT(!bb_socket_is_invalid(fd));
     if (connect(fd, (const struct sockaddr *)addr, sizeof(*addr)) != 0)
     {
 #ifdef _WIN32
@@ -1099,25 +1147,98 @@ static void raw_connect_or_die(bb_socket_t fd, const struct sockaddr_in *addr)
     }
 }
 
-static bool raw_recv_timed_out(void)
-{
-#ifdef _WIN32
-    return bb_socket_last_error() == WSAETIMEDOUT;
-#else
-    return bb_socket_would_block();
-#endif
-}
-
 typedef enum
 {
     RAW_PEER_CLOSED = 0, /* server closed (FIN or reset) */
-    RAW_TIMED_OUT        /* server kept the connection open and went quiet */
+    RAW_TIMED_OUT,       /* no data arrived within the bounded wait */
+    RAW_RESPONSE_COMPLETE /* a keep-alive response was fully received */
 } raw_result_t;
+
+/* Wait for a raw socket to become readable without relying on SO_RCVTIMEO,
+ * whose behavior has differed across the supported socket providers. */
+static int raw_wait_readable(bb_socket_t fd, int timeout_ms)
+{
+    fd_set read_set;
+    struct timeval timeout;
+    FD_ZERO(&read_set);
+    FD_SET(fd, &read_set);
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+#ifdef _WIN32
+    return select(0, &read_set, NULL, NULL, &timeout);
+#else
+    return select(fd + 1, &read_set, NULL, NULL, &timeout);
+#endif
+}
+
+/* Count complete HTTP responses in the accumulated buffer. The server emits
+ * Content-Length on every response, so a persistent connection need not close
+ * before a raw test can finish reading its response. */
+static size_t raw_complete_response_count(const char *resp, size_t length)
+{
+    size_t count = 0;
+    size_t offset = 0;
+
+    while (offset < length)
+    {
+        const char *message = resp + offset;
+        const char *head_end = strstr(message, "\r\n\r\n");
+        if (!head_end)
+            break;
+
+        const char *content_length = NULL;
+        const char *line = message;
+        while (line < head_end)
+        {
+            const char *line_end = strstr(line, "\r\n");
+            if (!line_end || line_end > head_end)
+                break;
+            if ((size_t)(line_end - line) >= 15 &&
+                bb_strncasecmp(line, "Content-Length:", 15) == 0)
+            {
+                content_length = line + 15;
+                break;
+            }
+            line = line_end + 2;
+        }
+        if (!content_length)
+            break;
+
+        while (*content_length == ' ' || *content_length == '\t')
+            content_length++;
+        char *number_end = NULL;
+        unsigned long long body_length = strtoull(content_length, &number_end, 10);
+        if (number_end == content_length || body_length > (unsigned long long)(SIZE_MAX - offset))
+            break;
+
+        size_t message_end = (size_t)(head_end - resp) + 4;
+        if ((size_t)body_length > length - message_end)
+            break;
+
+        offset = message_end + (size_t)body_length;
+        count++;
+    }
+
+    return count;
+}
+
+static size_t raw_expected_request_count(const void *request, size_t request_length)
+{
+    const char *bytes = (const char *)request;
+    const char marker[] = "HTTP/1.1\r\n";
+    size_t count = 0;
+    for (size_t i = 0; i + sizeof(marker) - 1 <= request_length; i++)
+    {
+        if (memcmp(bytes + i, marker, sizeof(marker) - 1) == 0)
+            count++;
+    }
+    return count ? count : 1;
+}
 
 /*
  * Sends `req` verbatim over a fresh TCP connection (bypassing bb_client, which
- * would normalise or reject malformed requests) and collects whatever the
- * server sends back until it closes the connection or stays silent for ~2s.
+ * would normalise or reject malformed requests). It reads until all expected
+ * responses are complete, the peer closes, or no data arrives for two seconds.
  */
 static raw_result_t raw_http_exchange(const void *req, size_t req_len, char *resp, size_t resp_cap)
 {
@@ -1126,24 +1247,17 @@ static raw_result_t raw_http_exchange(const void *req, size_t req_len, char *res
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(8080);
+    addr.sin_port = htons((unsigned short)http_test_port);
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
 
     raw_connect_or_die(fd, &addr);
 
-#ifdef _WIN32
-    DWORD tv = 2000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
-#else
-    struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-#endif
-
     /* The server may reset the connection mid-send once it has rejected the
      * request, so a short/failed send is not an error here. */
-    send(fd, req, req_len, MSG_NOSIGNAL);
+    (void)send(fd, req, req_len, MSG_NOSIGNAL);
 
     size_t total = 0;
+    size_t expected_responses = raw_expected_request_count(req, req_len);
     raw_result_t result = RAW_PEER_CLOSED;
 
     for (;;)
@@ -1151,18 +1265,43 @@ static raw_result_t raw_http_exchange(const void *req, size_t req_len, char *res
         if (total + 1 >= resp_cap)
             break;
 
+        if (raw_complete_response_count(resp, total) >= expected_responses &&
+            strstr(resp, "Connection: close") == NULL)
+        {
+            result = RAW_RESPONSE_COMPLETE;
+            break;
+        }
+
+        int ready = raw_wait_readable(fd, 2000);
+        if (ready == 0)
+        {
+            result = RAW_TIMED_OUT;
+            break;
+        }
+        if (ready < 0)
+        {
+#ifdef _WIN32
+            if (bb_socket_last_error() == WSAEINTR)
+                continue;
+#else
+            if (errno == EINTR)
+                continue;
+#endif
+            break;
+        }
+
         ssize_t n = recv(fd, resp + total, resp_cap - total - 1, 0);
         if (n > 0)
         {
             total += (size_t)n;
+            resp[total] = '\0';
             continue;
         }
         if (n == 0)
             break;
-
-        if (raw_recv_timed_out())
+        if (bb_socket_would_block())
             result = RAW_TIMED_OUT;
-        break; /* timeout or connection reset */
+        break;
     }
 
     resp[total] = '\0';
@@ -1179,7 +1318,7 @@ static void assert_server_healthy(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/");
+    bb_request_set_url(req, test_url("/"));
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -1364,7 +1503,7 @@ static bb_socket_t raw_connect(void)
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(8080);
+    addr.sin_port = htons((unsigned short)http_test_port);
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
 
     raw_connect_or_die(fd, &addr);
@@ -1771,31 +1910,31 @@ void test_pre_middleware_order_and_gate(void)
     bb_response_t *res = bb_client_get_response(client);
 
     /* both pre-middleware ran, in registration order, before the handler */
-    int before = counted_handler_calls;
-    BB_ASSERT(run_request(client, "GET", "http://127.0.0.1:8080/counted", NULL, NULL, NULL).code == 0);
+    int before = atomic_load_explicit(&counted_handler_calls, memory_order_relaxed);
+    BB_ASSERT(run_request(client, "GET", test_url("/counted"), NULL, NULL, NULL).code == 0);
     BB_ASSERT(bb_response_get_status(res) == 200);
     BB_ASSERT(strcmp(bb_response_get_body(res), "counted") == 0);
     BB_ASSERT(bb_response_get_header(res, "X-Trace") != NULL);
     BB_ASSERT(strcmp(bb_response_get_header(res, "X-Trace"), "ab") == 0);
-    BB_ASSERT(counted_handler_calls == before + 1);
+    BB_ASSERT(atomic_load_explicit(&counted_handler_calls, memory_order_relaxed) == before + 1);
 
     /* a pre-middleware that picks a 4xx and fails: the client sees it, the handler never runs */
-    before = counted_handler_calls;
-    BB_ASSERT(run_request(client, "GET", "http://127.0.0.1:8080/counted", NULL, "X-Gate", "deny").code == 0);
+    before = atomic_load_explicit(&counted_handler_calls, memory_order_relaxed);
+    BB_ASSERT(run_request(client, "GET", test_url("/counted"), NULL, "X-Gate", "deny").code == 0);
     BB_ASSERT(bb_response_get_status(res) == 401);
     BB_ASSERT(strcmp(bb_response_get_body(res), "denied") == 0);
     BB_ASSERT(strstr(bb_response_get_body(res), "gate-detail") == NULL);
-    BB_ASSERT(counted_handler_calls == before);
+    BB_ASSERT(atomic_load_explicit(&counted_handler_calls, memory_order_relaxed) == before);
 
     /* a pre-middleware that fails without a status becomes a plain 500, handler still not run */
-    BB_ASSERT(run_request(client, "GET", "http://127.0.0.1:8080/counted", NULL, "X-Gate", "crash").code == 0);
+    BB_ASSERT(run_request(client, "GET", test_url("/counted"), NULL, "X-Gate", "crash").code == 0);
     BB_ASSERT(bb_response_get_status(res) == 500);
     BB_ASSERT(strcmp(bb_response_get_body(res), "Internal Server Error") == 0);
     BB_ASSERT(strstr(bb_response_get_body(res), "gate-detail") == NULL);
-    BB_ASSERT(counted_handler_calls == before);
+    BB_ASSERT(atomic_load_explicit(&counted_handler_calls, memory_order_relaxed) == before);
 
     /* routes that do not match never reach the middleware, and the server is unaffected */
-    BB_ASSERT(run_request(client, "GET", "http://127.0.0.1:8080/no_such_route", NULL, "X-Gate", "deny").code == 0);
+    BB_ASSERT(run_request(client, "GET", test_url("/no_such_route"), NULL, "X-Gate", "deny").code == 0);
     BB_ASSERT(bb_response_get_status(res) == 404);
 
     bb_client_destroy(client);
@@ -1813,7 +1952,7 @@ void test_non_get_methods_with_body(void)
 
     for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++)
     {
-        BB_ASSERT(run_request(client, methods[i], "http://127.0.0.1:8080/echo", "payload-123", NULL, NULL).code == 0);
+        BB_ASSERT(run_request(client, methods[i], test_url("/echo"), "payload-123", NULL, NULL).code == 0);
 
         char expected[64];
         snprintf(expected, sizeof(expected), "%s payload-123", methods[i]);
@@ -1825,9 +1964,9 @@ void test_non_get_methods_with_body(void)
     }
 
     /* the method is part of route matching: a registered path with an unregistered method is refused */
-    BB_ASSERT(run_request(client, "PATCH", "http://127.0.0.1:8080/echo", "x", NULL, NULL).code == 0);
+    BB_ASSERT(run_request(client, "PATCH", test_url("/echo"), "x", NULL, NULL).code == 0);
     BB_ASSERT(bb_response_get_status(res) == 405 || bb_response_get_status(res) == 404);
-    BB_ASSERT(run_request(client, "GET", "http://127.0.0.1:8080/echo", NULL, NULL, NULL).code == 0);
+    BB_ASSERT(run_request(client, "GET", test_url("/echo"), NULL, NULL, NULL).code == 0);
     BB_ASSERT(bb_response_get_status(res) == 405 || bb_response_get_status(res) == 404);
 
     /* a large POST body survives the round trip */
@@ -1838,7 +1977,7 @@ void test_non_get_methods_with_body(void)
         big[i] = (char)('a' + (i % 26));
     big[size] = '\0';
 
-    bb_error_t err = bb_client_post(client, "http://127.0.0.1:8080/echo", big);
+    bb_error_t err = bb_client_post(client, test_url("/echo"), big);
     BB_ASSERT(err.code == 0);
     BB_ASSERT(bb_response_get_status(res) == 201);
     const char *got = bb_response_get_body(res);
@@ -1862,7 +2001,7 @@ void test_response_status_and_headers_roundtrip(void)
     for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++)
     {
         char url[64], code_str[16];
-        snprintf(url, sizeof(url), "http://127.0.0.1:8080/status/%d", codes[i]);
+        snprintf(url, sizeof(url), "%s/status/%d", test_url(""), codes[i]);
         snprintf(code_str, sizeof(code_str), "%d", codes[i]);
 
         bb_error_t err = run_request(client, "GET", url, NULL, NULL, NULL);
@@ -1923,7 +2062,7 @@ void test_client_connection_refused_then_reuse(void)
     }
 
     /* the same client object works against the live server afterwards */
-    BB_ASSERT(run_request(client, "GET", "http://127.0.0.1:8080/", NULL, NULL, NULL).code == 0);
+    BB_ASSERT(run_request(client, "GET", test_url("/"), NULL, NULL, NULL).code == 0);
     BB_ASSERT(bb_response_get_status(res) == 200);
     BB_ASSERT(strcmp(bb_response_get_body(res), "Hello, Blue-Bird :)") == 0);
 
@@ -1953,7 +2092,7 @@ void test_request_header_name_case(void)
                          "GET /counted HTTP/1.1\r\nHost: localhost\r\n%s: deny\r\n\r\n", spellings[i]);
         BB_ASSERT(n > 0 && (size_t)n < sizeof(req));
 
-        int before = counted_handler_calls;
+        int before = atomic_load_explicit(&counted_handler_calls, memory_order_relaxed);
         char resp[4096];
         (void)raw_http_exchange(req, (size_t)n, resp, sizeof(resp));
 
@@ -1961,7 +2100,7 @@ void test_request_header_name_case(void)
             fprintf(stderr, "header spelled \"%s\" was not recognised:\n%s\n", spellings[i], resp);
         BB_ASSERT(strstr(resp, " 401 ") != NULL);
         BB_ASSERT(strstr(resp, "denied") != NULL);
-        BB_ASSERT(counted_handler_calls == before);
+        BB_ASSERT(atomic_load_explicit(&counted_handler_calls, memory_order_relaxed) == before);
     }
 
     assert_server_healthy();
@@ -2023,7 +2162,7 @@ void test_many_requests(void)
         bb_response_t *res = bb_client_get_response(client);
 
         bb_request_set_method(req, "GET");
-        bb_request_set_url(req, "http://127.0.0.1:8080/");
+        bb_request_set_url(req, test_url("/"));
         bb_request_set_body(req, "");
 
         bb_error_t err = bb_client_execute(client);
@@ -2047,7 +2186,7 @@ void test_client_reset_reuse(void)
     /* ---------- Request #1 ---------- */
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/");
+    bb_request_set_url(req, test_url("/"));
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -2063,7 +2202,7 @@ void test_client_reset_reuse(void)
     /* ---------- Request #2 ---------- */
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/param/bluebird");
+    bb_request_set_url(req, test_url("/param/bluebird"));
     bb_request_set_body(req, "");
 
     err = bb_client_execute(client);
@@ -2085,7 +2224,7 @@ void test_client_reset_different_host(void)
     bb_response_t *res = bb_client_get_response(client);
 
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://127.0.0.1:8080/");
+    bb_request_set_url(req, test_url("/"));
     bb_request_set_body(req, "");
 
     bb_error_t err = bb_client_execute(client);
@@ -2100,7 +2239,7 @@ void test_client_reset_different_host(void)
      * Exercises URL re-parsing and reconnect logic.
      */
     bb_request_set_method(req, "GET");
-    bb_request_set_url(req, "http://localhost:8080/");
+    bb_request_set_url(req, test_url("/"));
     bb_request_set_body(req, "");
 
     err = bb_client_execute(client);
@@ -2125,7 +2264,7 @@ void test_client_multiple_reuse(void)
         bb_client_reset(client);
 
         bb_request_set_method(req, "GET");
-        bb_request_set_url(req, "http://127.0.0.1:8080/");
+        bb_request_set_url(req, test_url("/"));
         bb_request_set_body(req, "");
 
         bb_error_t err = bb_client_execute(client);
@@ -2137,7 +2276,7 @@ void test_client_multiple_reuse(void)
     bb_client_destroy(client);
 }
 
-static volatile int async_done = 0;
+static atomic_int async_done = ATOMIC_VAR_INIT(0);
 
 static void async_get_cb(bb_client_t *client, bb_error_t err, void *userdata)
 {
@@ -2150,29 +2289,33 @@ static void async_get_cb(bb_client_t *client, bb_error_t err, void *userdata)
     BB_ASSERT(bb_response_get_status(res) == 200);
     BB_ASSERT(strcmp(bb_response_get_body(res), "Hello, Blue-Bird :)") == 0);
 
-    async_done = 1;
+    atomic_store_explicit(&async_done, 1, memory_order_release);
 }
 
 void test_async_get(void)
 {
     printf("Testing async GET...\n");
 
-    async_done = 0;
+    atomic_store_explicit(&async_done, 0, memory_order_relaxed);
 
     bb_client_t *client = bb_client_create();
 
-    bb_client_get_async(client, "http://127.0.0.1:8080/", async_get_cb, NULL);
+    bb_client_get_async(client, test_url("/"), async_get_cb, NULL);
 
     bb_runtime_set_running(bb_runtime_default());
-    while (!async_done)
+    int wait_ms = 0;
+    while (!atomic_load_explicit(&async_done, memory_order_acquire) && wait_ms < 5000)
     {
         bb_runtime_tick(bb_runtime_default());
+        bb_usleep(1000);
+        wait_ms++;
     }
+    BB_ASSERT(atomic_load_explicit(&async_done, memory_order_acquire) == 1);
 
     bb_client_destroy(client);
 }
 
-static volatile int async_completed = 0;
+static atomic_int async_completed = ATOMIC_VAR_INIT(0);
 
 static void async_many_cb(bb_client_t *client, bb_error_t err, void *userdata)
 {
@@ -2185,24 +2328,28 @@ static void async_many_cb(bb_client_t *client, bb_error_t err, void *userdata)
     BB_ASSERT(bb_response_get_status(res) == 200);
     BB_ASSERT(strcmp(bb_response_get_body(res), "Hello, Blue-Bird :)") == 0);
 
-    async_completed++;
+    atomic_fetch_add_explicit(&async_completed, 1, memory_order_release);
 }
 
 void test_async_many_clients(void)
 {
     printf("Testing many async clients...\n");
     const int count = 100;
-    async_completed = 0;
+    atomic_store_explicit(&async_completed, 0, memory_order_relaxed);
     bb_client_t **client_list = malloc(sizeof(bb_client_t *) * (size_t)count);
     for (int i = 0; i < count; i++)
     {
         client_list[i] = bb_client_create();
-        bb_client_get_async(client_list[i], "http://127.0.0.1:8080/", async_many_cb, NULL);
+        bb_client_get_async(client_list[i], test_url("/"), async_many_cb, NULL);
     }
-    while (async_completed < count)
+    int wait_ms = 0;
+    while (atomic_load_explicit(&async_completed, memory_order_acquire) < count && wait_ms < 10000)
     {
         bb_runtime_tick(bb_runtime_default());
+        bb_usleep(1000);
+        wait_ms++;
     }
+    BB_ASSERT(atomic_load_explicit(&async_completed, memory_order_acquire) == count);
     for (int i = 0; i < count; i++)
     {
         bb_client_destroy(client_list[i]);
@@ -2326,7 +2473,7 @@ void test_route_matching_semantics(void)
     exchange_get("get", "/prec/static", resp, sizeof(resp));
     BB_ASSERT(resp_status(resp) == 404);
 
-    int before = counted_handler_calls;
+    int before = atomic_load_explicit(&counted_handler_calls, memory_order_relaxed);
     static const char *const wrong_methods[] = {"POST", "PUT", "DELETE", "PATCH", "OPTIONS"};
     for (size_t i = 0; i < sizeof(wrong_methods) / sizeof(wrong_methods[0]); i++)
     {
@@ -2339,7 +2486,7 @@ void test_route_matching_semantics(void)
         BB_ASSERT(resp_status(resp) == 404);
         BB_ASSERT(strcmp(resp_body(resp), "Route Not Found") == 0);
     }
-    BB_ASSERT(counted_handler_calls == before); /* none of them reached the handler */
+    BB_ASSERT(atomic_load_explicit(&counted_handler_calls, memory_order_relaxed) == before); /* none of them reached the handler */
 
     /* HEAD finds no route of its own here: a 404 whose head says how long the
      * body would have been, followed by no body at all. */
@@ -2349,7 +2496,7 @@ void test_route_matching_semantics(void)
     char length[32];
     resp_header_value(resp, "Content-Length", length, sizeof(length));
     BB_ASSERT(strcmp(length, "15") == 0);
-    BB_ASSERT(counted_handler_calls == before);
+    BB_ASSERT(atomic_load_explicit(&counted_handler_calls, memory_order_relaxed) == before);
 
     assert_server_healthy();
 }
@@ -2553,14 +2700,14 @@ static void *distinct_requests_client(void *arg)
         char url[256], expected[256], body[128];
 
         /* path parameter */
-        snprintf(url, sizeof(url), "http://127.0.0.1:8080/param/t%d_r%d", id, round);
+        snprintf(url, sizeof(url), "%s/param/t%d_r%d", test_url(""), id, round);
         snprintf(expected, sizeof(expected), "name: t%d_r%d", id, round);
         BB_ASSERT(run_request(client, "GET", url, NULL, NULL, NULL).code == 0);
         BB_ASSERT(bb_response_get_status(res) == 200);
         BB_ASSERT(strcmp(bb_response_get_body(res), expected) == 0);
 
         /* query parameter */
-        snprintf(url, sizeof(url), "http://127.0.0.1:8080/q_param?val=q%d-%d", id, round);
+        snprintf(url, sizeof(url), "%s/q_param?val=q%d-%d", test_url(""), id, round);
         snprintf(expected, sizeof(expected), "val: q%d-%d", id, round);
         BB_ASSERT(run_request(client, "GET", url, NULL, NULL, NULL).code == 0);
         BB_ASSERT(bb_response_get_status(res) == 200);
@@ -2569,18 +2716,18 @@ static void *distinct_requests_client(void *arg)
         /* body and method, answered with 201 */
         snprintf(body, sizeof(body), "payload from %d round %d", id, round);
         snprintf(expected, sizeof(expected), "POST %s", body);
-        BB_ASSERT(run_request(client, "POST", "http://127.0.0.1:8080/echo", body, NULL, NULL).code == 0);
+        BB_ASSERT(run_request(client, "POST", test_url("/echo"), body, NULL, NULL).code == 0);
         BB_ASSERT(bb_response_get_status(res) == 201);
         BB_ASSERT(strcmp(bb_response_get_body(res), expected) == 0);
 
         /* a request header carried through to the handler */
         snprintf(body, sizeof(body), "h%d.%d", id, round);
-        BB_ASSERT(run_request(client, "GET", "http://127.0.0.1:8080/header?name=X-Who", NULL, "X-Who", body).code == 0);
+        BB_ASSERT(run_request(client, "GET", test_url("/header?name=X-Who"), NULL, "X-Who", body).code == 0);
         BB_ASSERT(bb_response_get_status(res) == 200);
         BB_ASSERT(strcmp(bb_response_get_body(res), body) == 0);
 
         /* an error answer in the middle of the successes */
-        snprintf(url, sizeof(url), "http://127.0.0.1:8080/nope/%d/%d", id, round);
+        snprintf(url, sizeof(url), "%s/nope/%d/%d", test_url(""), id, round);
         BB_ASSERT(run_request(client, "GET", url, NULL, NULL, NULL).code == 0);
         BB_ASSERT(bb_response_get_status(res) == 404);
     }
@@ -2597,7 +2744,7 @@ void test_concurrent_distinct_requests(void)
     for (int i = 0; i < DISTINCT_CLIENT_THREADS; i++)
         BB_ASSERT(pthread_create(&threads[i], NULL, distinct_requests_client, (void *)(intptr_t)i) == 0);
     for (int i = 0; i < DISTINCT_CLIENT_THREADS; i++)
-        pthread_join(threads[i], NULL);
+        BB_ASSERT(pthread_join(threads[i], NULL) == 0);
 
     assert_server_healthy();
 }
@@ -2605,15 +2752,39 @@ void test_concurrent_distinct_requests(void)
 int main(void)
 {
     pthread_t thread_id;
-    if (pthread_create(&thread_id, NULL, server, NULL) != 0)
+    if (configure_http_test_server() != 0)
     {
-        fprintf(stderr, "Error creating server thread\n");
+        fprintf(stderr, "Failed to create/start HTTP test server\n");
+        if (http_test_server)
+            bb_server_destroy(http_test_server);
+        if (server_runtime)
+            bb_runtime_destroy(server_runtime);
         return 1;
     }
 
-    while (!bb_runtime_is_running(server_runtime))
+    if (pthread_create(&thread_id, NULL, server, NULL) != 0)
     {
-        bb_usleep(10000);
+        fprintf(stderr, "Error creating server runtime thread\n");
+        bb_server_destroy(http_test_server);
+        bb_runtime_destroy(server_runtime);
+        return 1;
+    }
+
+    /* The listener is already bound; wait only for the event loop to start. */
+    int startup_wait_ms = 0;
+    while (!bb_runtime_is_running(server_runtime) && startup_wait_ms < 5000)
+    {
+        bb_usleep(1000);
+        startup_wait_ms++;
+    }
+    if (!bb_runtime_is_running(server_runtime))
+    {
+        fprintf(stderr, "HTTP test runtime did not start within 5 seconds\n");
+        bb_runtime_stop(server_runtime);
+        pthread_join(thread_id, NULL);
+        bb_server_destroy(http_test_server);
+        bb_runtime_destroy(server_runtime);
+        return 1;
     }
 
     test_root_req();
@@ -2681,5 +2852,7 @@ int main(void)
     pthread_join(thread_id, NULL);
 
     bb_runtime_destroy(bb_runtime_default());
+    bb_server_destroy(http_test_server);
+    bb_runtime_destroy(server_runtime);
     return 0;
 }
