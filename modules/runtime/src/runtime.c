@@ -215,7 +215,7 @@ bb_runtime_t *bb_runtime_create(void)
         return NULL;
     }
 
-    runtime->running = false;
+    atomic_init(&runtime->running, false);
 
     return runtime;
 }
@@ -481,7 +481,7 @@ void bb_runtime_tick(bb_runtime_t *runtime)
     // Execute scheduled tasks
     bb_task_t *task;
 
-    while (runtime->running && (task = bb_scheduler_next(runtime->scheduler)))
+    while (atomic_load_explicit(&runtime->running, memory_order_acquire) && (task = bb_scheduler_next(runtime->scheduler)))
     {
         task->state &= ~BB_TASK_SCHEDULED;
 
@@ -503,9 +503,9 @@ void bb_runtime_run(bb_runtime_t *runtime)
         return;
     }
 
-    runtime->running = true;
+    atomic_store_explicit(&runtime->running, true, memory_order_release);
 
-    while (runtime->running)
+    while (atomic_load_explicit(&runtime->running, memory_order_acquire))
     {
         bb_runtime_tick(runtime);
     }
@@ -518,7 +518,7 @@ void bb_runtime_set_running(bb_runtime_t *runtime)
         return;
     }
 
-    runtime->running = true;
+    atomic_store_explicit(&runtime->running, true, memory_order_release);
 }
 
 void bb_runtime_stop(bb_runtime_t *runtime)
@@ -528,7 +528,7 @@ void bb_runtime_stop(bb_runtime_t *runtime)
         return;
     }
 
-    runtime->running = false;
+    atomic_store_explicit(&runtime->running, false, memory_order_release);
 }
 
 bool bb_runtime_is_running(bb_runtime_t *runtime)
@@ -537,7 +537,7 @@ bool bb_runtime_is_running(bb_runtime_t *runtime)
     {
         return false;
     }
-    return runtime->running;
+    return atomic_load_explicit(&runtime->running, memory_order_acquire);
 }
 
 static int _watch_fd(bb_runtime_t *runtime, bb_socket_t fd, int events, bb_watch_mode_t mode, bb_task_t *task)

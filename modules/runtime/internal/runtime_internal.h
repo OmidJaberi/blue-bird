@@ -4,6 +4,7 @@
 
 #include "blue-bird/runtime/runtime.h"
 #include "blue-bird/utils/platform.h"
+#include <stdatomic.h>
 
 #include "scheduler.h"
 #include "poller.h"
@@ -36,7 +37,7 @@ typedef struct _bb_runtime_watcher {
 } _bb_runtime_watcher_t;
 
 struct bb_runtime {
-    bool running;
+    atomic_bool running;
     bb_scheduler_t *scheduler;
     bb_poller_t *poller;
 
