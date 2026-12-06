@@ -66,6 +66,9 @@ function(bb_add_module_tests MODULE_NAME MODULE_TARGET)
             COMMAND $<TARGET_FILE:${test_target}>
         )
 
+        # Integration tests must fail visibly rather than hang a CI worker.
+        set_tests_properties("${MODULE_NAME}.${test_name}" PROPERTIES TIMEOUT 120)
+
     endforeach()
 
 endfunction()
