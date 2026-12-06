@@ -6,6 +6,10 @@ project(
     LANGUAGES C
 )
 
+if(MSVC)
+    add_compile_options(/experimental:c11atomics)
+endif()
+
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 

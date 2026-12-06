@@ -188,7 +188,7 @@ bb_error_t fail_post_middleware(bb_request_t *req, bb_response_t *res)
 
 /* ---- pre-middleware, non-GET routes and status/header round trips ---- */
 
-static atomic_int counted_handler_calls = ATOMIC_VAR_INIT(0);
+static atomic_int counted_handler_calls = 0;
 
 /* Tags every response so tests can see which pre-middleware ran, and in what order. */
 bb_error_t pre_trace_a(bb_request_t *req, bb_response_t *res)
@@ -2276,7 +2276,7 @@ void test_client_multiple_reuse(void)
     bb_client_destroy(client);
 }
 
-static atomic_int async_done = ATOMIC_VAR_INIT(0);
+static atomic_int async_done = 0;
 
 static void async_get_cb(bb_client_t *client, bb_error_t err, void *userdata)
 {
@@ -2315,7 +2315,7 @@ void test_async_get(void)
     bb_client_destroy(client);
 }
 
-static atomic_int async_completed = ATOMIC_VAR_INIT(0);
+static atomic_int async_completed = 0;
 
 static void async_many_cb(bb_client_t *client, bb_error_t err, void *userdata)
 {
