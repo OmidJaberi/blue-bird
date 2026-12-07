@@ -91,7 +91,6 @@ The runtime intentionally does NOT yet support:
 - preemptive scheduling
 - thread pools
 - io_uring
-- epoll/kqueue backends
 - cancellation propagation
 - structured concurrency
 
@@ -233,6 +232,18 @@ Timers integrate directly into the runtime loop.
 ---
 
 # Runtime Architecture
+
+The runtime selects its polling backend at build time:
+
+- Linux uses **epoll**.
+- macOS and supported BSD systems use **kqueue**.
+- Windows uses **WSAPoll**.
+- Other platforms use the portable **poll** backend where available.
+
+The `epoll` and `kqueue` backends use persistent kernel registrations. The
+`poll`/`WSAPoll` backend rebuilds the poll descriptor array for each wait, so
+its polling cost scales with the number of registered descriptors. The runtime
+keeps descriptor lookup efficient independently of the backend.
 
 The runtime currently follows this high-level architecture:
 
@@ -471,13 +482,15 @@ MVP infrastructure
 
 Current limitations include:
 
-- select()-based polling backend
 - no coroutine support
-- no transport backpressure
-- no cancellation model
-- no multithreading
-- limited scalability
+- no cancellation model or cancellation propagation
+- no multithreading or worker pool
+- no io_uring backend
+- the `poll`/`WSAPoll` fallback rebuilds its descriptor array for each wait
 - blocking-style HTTP parsing still exists in some subsystems
+
+The Linux `epoll` and macOS/BSD `kqueue` backends avoid the descriptor-array
+rebuild used by the portable polling backend.
 
 These are expected future evolution areas.
 
@@ -565,8 +578,6 @@ without rewriting the entire runtime architecture.
 
 Potential future additions include:
 
-- epoll backend
-- kqueue backend
 - io_uring support
 - coroutine integration
 - async/await layer
