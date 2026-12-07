@@ -48,19 +48,20 @@ See [Runtime Benchmarks](runtime/benchmarks.md).
 
 # Using an Installed Blue-Bird Package
 
-Blue-Bird installs its public headers, libraries, and CMake package by default.
-To install into a system prefix (or a staging directory), configure and build:
+Installation is disabled by default. Enable it explicitly when configuring
+the build with `-DBLUEBIRD_INSTALL=ON`. To install into a system prefix (or a
+staging directory), configure, build, and install:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBLUEBIRD_INSTALL=ON
 cmake --build build --config Release
-cmake --install build --prefix /usr/local
+cmake --install build --config Release --prefix /usr/local
 ```
 
 To stage an installation without writing to the system, use a prefix:
 
 ```bash
-cmake --install build --prefix "$PWD/stage"
+cmake --install build --config Release --prefix "$PWD/stage"
 ```
 
 A consuming CMake project can then use the exported umbrella target:
