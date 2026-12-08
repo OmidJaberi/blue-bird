@@ -94,7 +94,20 @@ jobs:
         run: |
           vcpkg install sqlite3:x64-windows pthreads:x64-windows
 
-      - name: Configure
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DBLUEBIRD_INSTALL=ON
+          -DBUILD_TESTS=ON
+          -DBUILD_EXAMPLES=OFF
+          -DBUILD_TOOLS=OFF
+          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+
+      - name: Configure (Linux/macOS)
+        if: runner.os != 'Windows'
         run: >
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Release
@@ -112,7 +125,16 @@ jobs:
       - name: Install to staging prefix
         run: cmake --install build --config Release --prefix "${{ runner.temp }}/bluebird-stage"
 
-      - name: Configure installed-package consumer
+      - name: Configure installed-package consumer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: >
+          cmake -S tests/package-consumer -B package-consumer-build
+          -DCMAKE_PREFIX_PATH="${{ runner.temp }}/bluebird-stage"
+          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+
+      - name: Configure installed-package consumer (Linux/macOS)
+        if: runner.os != 'Windows'
         run: >
           cmake -S tests/package-consumer -B package-consumer-build
           -DCMAKE_PREFIX_PATH="${{ runner.temp }}/bluebird-stage"
