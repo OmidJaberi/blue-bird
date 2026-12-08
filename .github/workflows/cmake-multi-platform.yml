@@ -198,6 +198,79 @@ jobs:
         working-directory: build
         run: ctest --build-config ${{ matrix.build_type }} --output-on-failure -j2
 
+
+  # Build and consume the installed package from a clean downstream project.
+  # This runs on every push and pull request, independently of the release
+  # workflow, so exported-target and install-rule regressions are caught early.
+  package-consumer:
+    name: Package consumer / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu / GCC
+            os: ubuntu-latest
+          - name: macOS / Clang
+            os: macos-latest
+          - name: Windows / MSVC
+            os: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
+        run: vcpkg install sqlite3:x64-windows pthreads:x64-windows
+
+      - name: Configure Blue-Bird (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DBLUEBIRD_INSTALL=ON
+          -DBUILD_TESTS=OFF
+          -DBUILD_EXAMPLES=OFF
+          -DBUILD_TOOLS=OFF
+          -DBB_BUILD_BENCHMARKS=OFF
+
+      - name: Configure Blue-Bird (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DBLUEBIRD_INSTALL=ON
+          -DBUILD_TESTS=OFF
+          -DBUILD_EXAMPLES=OFF
+          -DBUILD_TOOLS=OFF
+          -DBB_BUILD_BENCHMARKS=OFF
+          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+
+      - name: Build Blue-Bird
+        run: cmake --build build --config Release --parallel
+
+      - name: Install to staging prefix
+        run: cmake --install build --config Release --prefix "${{ runner.temp }}/bluebird-stage"
+
+      - name: Configure external consumer
+        run: >
+          cmake -S tests/package-consumer -B package-consumer-build
+          -DCMAKE_PREFIX_PATH="${{ runner.temp }}/bluebird-stage"
+
+      - name: Build external consumer
+        run: cmake --build package-consumer-build --config Release --parallel
+
+      - name: Run external consumer
+        run: ctest --test-dir package-consumer-build --build-config Release --output-on-failure
+
   # SQLite is optional (-DBB_WITH_SQLITE=OFF). This job installs no SQLite
   # development files at all, so it fails if anything still needs them.
   no-sqlite:
