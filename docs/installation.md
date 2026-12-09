@@ -124,6 +124,22 @@ architecture. Build a separate archive for each target platform and desired
 feature configuration; CPack does not make a binary built on one platform
 portable to another.
 
+### Automated GitHub releases
+
+The `Release` GitHub Actions workflow builds and tests Linux, macOS, and
+Windows packages, verifies each staged installation with the external package
+consumer, and publishes the archives with a `SHA256SUMS.txt` manifest.
+
+A pushed version tag starts the workflow automatically. The tag must match the
+`VERSION` in the root `CMakeLists.txt`, using `vMAJOR.MINOR.PATCH` format. A
+prerelease suffix is also accepted, for example `v0.3.0-rc.1`; it is published
+as a GitHub prerelease and included in the package filename. The workflow can
+also be started manually for an existing tag through **Actions → Release → Run
+workflow**.
+
+The workflow publishes only after all three platform jobs succeed. The
+checksum manifest is generated and verified before the release is published.
+
 ## Verify a staged package
 
 The repository includes a minimal consumer project in
