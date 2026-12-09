@@ -24,6 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      package_version: ${{ steps.version.outputs.package_version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,6 +35,8 @@ jobs:
       - name: Check tag against project version
         id: version
         shell: bash
+        env:
+          RELEASE_TAG_INPUT: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           version="$(sed -n '/^project(/,/^[)]/s/^[[:space:]]*VERSION[[:space:]]\+\([0-9][^[:space:]]*\).*/\1/p' CMakeLists.txt | head -n 1)"
@@ -43,10 +47,21 @@ jobs:
 
           tag="${GITHUB_REF_NAME}"
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            tag="${{ inputs.tag }}"
+            tag="${RELEASE_TAG_INPUT}"
           fi
 
-          if [[ "$tag" != "v$version" ]]; then
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z]+([.-][0-9A-Za-z]+)*))?$ ]]; then
+            echo "Release tag '$tag' is not a supported version tag (expected vMAJOR.MINOR.PATCH[-PRERELEASE])." >&2
+            exit 1
+          fi
+
+          tag_version="${BASH_REMATCH[1]}"
+          prerelease="false"
+          if [[ "$tag" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          if [[ "$tag_version" != "$version" ]]; then
             echo "Release tag '$tag' does not match CMake project version '$version'." >&2
             exit 1
           fi
@@ -57,6 +72,8 @@ jobs:
           fi
 
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "package_version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
   package:
     name: Package / ${{ matrix.platform }}
@@ -146,7 +163,13 @@ jobs:
         run: ctest --test-dir package-consumer-build --build-config Release --output-on-failure
 
       - name: Create release archive
-        run: cpack --config build/CPackConfig.cmake -C Release -G ${{ matrix.generator }} -B dist
+        run: >
+          cpack --config build/CPackConfig.cmake
+          -C Release
+          -G ${{ matrix.generator }}
+          -B dist
+          -D CPACK_PACKAGE_VERSION=${{ needs.validate-tag.outputs.package_version }}
+          -D CPACK_PACKAGE_FILE_NAME=Blue-Bird-${{ needs.validate-tag.outputs.package_version }}-${{ matrix.platform }}-${{ runner.arch }}
 
       - name: Upload platform package
         uses: actions/upload-artifact@v4
@@ -188,6 +211,7 @@ jobs:
               lines.append(f"{digest}  {package.name}")
           (Path("dist") / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n")
           PY
+          (cd dist && sha256sum --check SHA256SUMS.txt)
 
       - name: List release assets
         run: ls -lah dist
@@ -198,5 +222,5 @@ jobs:
           tag_name: ${{ needs.validate-tag.outputs.tag }}
           name: Blue-Bird ${{ needs.validate-tag.outputs.tag }}
           generate_release_notes: true
-          prerelease: ${{ contains(needs.validate-tag.outputs.tag, '-') }}
+          prerelease: ${{ needs.validate-tag.outputs.prerelease }}
           files: dist/*
