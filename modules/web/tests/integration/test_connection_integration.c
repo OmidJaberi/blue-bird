@@ -3,6 +3,9 @@
 #include <blue-bird/utils/platform.h>
 #include <blue-bird/error/assert.h>
 #include <pthread.h>
+#if !defined(_WIN32)
+#include <sys/select.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -11,6 +14,21 @@
 
 static volatile int finished = 0;
 static bb_connection_t *server_listener = NULL;
+
+
+static void complete_client_connect(bb_connection_t *client)
+{
+    fd_set write_fds;
+    FD_ZERO(&write_fds);
+    FD_SET(client->fd, &write_fds);
+    struct timeval timeout = { 2, 0 };
+#if defined(_WIN32)
+    BB_ASSERT(select(0, NULL, &write_fds, NULL, &timeout) > 0);
+#else
+    BB_ASSERT(select(client->fd + 1, NULL, &write_fds, NULL, &timeout) > 0);
+#endif
+    BB_ASSERT(!BB_FAILED(bb_connection_complete_connect(client)));
+}
 
 /* ============================================================
  * Server
@@ -44,6 +62,7 @@ static void connection_test(void)
     bb_connection_t *client = bb_connection_connect_nonblocking("127.0.0.1", "18080");
 
     BB_ASSERT(client != NULL);
+    complete_client_connect(client);
 
     bb_connection_t *server = NULL;
 
@@ -66,6 +85,7 @@ static void client_to_server_test(void)
     bb_connection_t *client = bb_connection_connect_nonblocking("127.0.0.1", "18080");
 
     BB_ASSERT(client);
+    complete_client_connect(client);
 
     bb_connection_t *server = NULL;
 
@@ -101,6 +121,7 @@ static void server_to_client_test(void)
     bb_connection_t *client = bb_connection_connect_nonblocking("127.0.0.1", "18080");
 
     BB_ASSERT(client);
+    complete_client_connect(client);
 
     bb_connection_t *server = NULL;
 
@@ -138,6 +159,7 @@ static void large_transfer_test(void)
     bb_connection_t *client = bb_connection_connect_nonblocking("127.0.0.1", "18080");
 
     BB_ASSERT(client);
+    complete_client_connect(client);
 
     bb_connection_t *server = NULL;
 

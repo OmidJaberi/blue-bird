@@ -18,6 +18,7 @@ bb_connection_t *bb_connection_create(bb_socket_t fd)
     }
 
     connection->fd = fd;
+    connection->connect_pending = false;
     connection->state = BB_CONNECTION_READING;
 
     // Read buffer
@@ -391,27 +392,92 @@ bb_connection_t *bb_connection_connect(const char *host, const char *port_str)
     return connection;
 }
 
+static int _bb_socket_connect_in_progress(void)
+{
+#if defined(_WIN32)
+    int error = bb_socket_last_error();
+    return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS || error == WSAEALREADY;
+#else
+    int error = bb_socket_last_error();
+    return error == EINPROGRESS || error == EALREADY || error == EWOULDBLOCK || error == EAGAIN;
+#endif
+}
+
 bb_connection_t *bb_connection_connect_nonblocking(const char *host, const char *port_str)
 {
-    bb_socket_t fd = _connect(host, port_str);
-
-    if (fd < 0)
-    {
+    if (!host || !*host || !port_str || !*port_str)
         return NULL;
-    }
 
-    if (bb_socket_set_nonblocking(fd) != 0)
-    {
-        bb_socket_close(fd);
+    struct addrinfo hints = {0};
+    struct addrinfo *res = NULL;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    /* Name resolution is currently synchronous; socket connect itself is not. */
+    if (getaddrinfo(host, port_str, &hints, &res) != 0)
         return NULL;
+
+    bb_connection_t *connection = NULL;
+    for (struct addrinfo *p = res; p; p = p->ai_next)
+    {
+        bb_socket_t fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (bb_socket_is_invalid(fd))
+            continue;
+
+        if (bb_socket_set_nonblocking(fd) != 0)
+        {
+            bb_socket_close(fd);
+            continue;
+        }
+
+        int rc = connect(fd, p->ai_addr, (int)p->ai_addrlen);
+        bool pending = false;
+        if (rc == BB_SOCKET_ERROR)
+        {
+            if (!_bb_socket_connect_in_progress())
+            {
+                bb_socket_close(fd);
+                continue;
+            }
+            pending = true;
+        }
+
+        connection = bb_connection_create(fd);
+        if (!connection)
+        {
+            bb_socket_close(fd);
+            break;
+        }
+        connection->connect_pending = pending;
+        break;
     }
 
-    bb_connection_t *connection = bb_connection_create(fd);
-    if (!connection)
-    {
-        bb_socket_close(fd);
-    }
+    freeaddrinfo(res);
     return connection;
+}
+
+bb_error_t bb_connection_complete_connect(bb_connection_t *connection)
+{
+    if (!connection)
+        return BB_ERROR(BB_ERR_NULL, "Null connection.");
+    if (!connection->connect_pending)
+        return BB_SUCCESS();
+
+    int socket_error = 0;
+#if defined(_WIN32)
+    int length = (int)sizeof(socket_error);
+    if (getsockopt(connection->fd, SOL_SOCKET, SO_ERROR, (char *)&socket_error, &length) == SOCKET_ERROR)
+#else
+    socklen_t length = (socklen_t)sizeof(socket_error);
+    if (getsockopt(connection->fd, SOL_SOCKET, SO_ERROR, &socket_error, &length) == -1)
+#endif
+        return BB_ERROR(BB_ERR_NETWORK, "Failed to inspect pending socket connection.");
+
+    if (socket_error != 0)
+        return BB_ERROR(BB_ERR_NETWORK, "TCP connection failed.");
+
+    connection->connect_pending = false;
+    return BB_SUCCESS();
 }
 
 int bb_connection_upgrade_to_tls(bb_connection_t *connection, bb_tls_context_t *tls_ctx)

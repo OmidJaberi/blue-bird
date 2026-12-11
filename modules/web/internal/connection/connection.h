@@ -58,6 +58,7 @@ typedef struct write_buffer {
 
 typedef struct bb_connection {
     bb_socket_t fd;
+    bool connect_pending; /* Nonblocking outbound TCP connect is awaiting completion. */
 
     bb_connection_state_t state;
 
@@ -97,7 +98,15 @@ void bb_connection_discard_read(bb_connection_t *connection, size_t n);
 bb_connection_t *bb_connection_serve(int port);
 bb_connection_t *bb_connection_accept(bb_socket_t server_fd);
 bb_connection_t *bb_connection_connect(const char *host, const char *port_str);
+/*
+ * Starts a nonblocking TCP connect. The returned connection may still be
+ * pending; callers must wait for writable readiness and then call
+ * bb_connection_complete_connect(). Hostname resolution currently uses
+ * synchronous getaddrinfo(), so DNS may still block the calling thread.
+ */
 bb_connection_t *bb_connection_connect_nonblocking(const char *host, const char *port_str);
+/* Complete a pending nonblocking connect after socket writability is reported. */
+bb_error_t bb_connection_complete_connect(bb_connection_t *connection);
 bb_error_t bb_connection_read(bb_connection_t *connection);
 bb_error_t bb_connection_write(bb_connection_t *connection);
 

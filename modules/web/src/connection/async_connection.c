@@ -244,7 +244,10 @@ static void _bb_write_task_step(bb_task_t *task, bb_async_connection_t *async_co
         return;
     }
     bb_connection_t *conn = async_conn->connection;
-    bb_error_t err = bb_connection_write(conn);
+    /* The write watch also signals completion of a nonblocking TCP connect. */
+    bb_error_t err = bb_connection_complete_connect(conn);
+    if (!BB_FAILED(err))
+        err = bb_connection_write(conn);
     if (BB_FAILED(err))
     {
         bb_runtime_cancel_task(async_conn->runtime, task);

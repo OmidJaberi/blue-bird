@@ -5,6 +5,9 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 
 static void _bb_replace_string(char **dst, const char *src)
 {
@@ -104,121 +107,160 @@ void bb_client_request_set_method(bb_client_request_t *req, const char *method)
     req->method = bb_strdup(method);
 }
 
+static char *_bb_copy_range(const char *begin, const char *end)
+{
+    size_t length = (size_t)(end - begin);
+    char *copy = malloc(length + 1);
+    if (!copy) return NULL;
+    memcpy(copy, begin, length);
+    copy[length] = '\0';
+    return copy;
+}
+
+static int _bb_valid_hostname(const char *host, size_t length)
+{
+    if (length == 0) return 0;
+    for (size_t i = 0; i < length; ++i)
+    {
+        unsigned char c = (unsigned char)host[i];
+        if (isspace(c) || c < 0x21 || c == '/' || c == '?' || c == '#' || c == '@')
+            return 0;
+    }
+    return 1;
+}
+
 void bb_client_request_set_url(bb_client_request_t *req, const char *url)
 {
-    if (!req)
-    {
-        return;
-    }
+    if (!req) return;
 
     _bb_replace_string(&req->url, url);
-
     free(req->scheme);
     free(req->host);
     free(req->path);
-
     req->scheme = NULL;
     req->host = NULL;
     req->path = NULL;
-    req->port = 80;
+    req->port = -1;
 
-    if (!url)
-    {
-        return;
-    }
+    if (!url || !*url) return;
 
-    /*
-     * Relative URL.
-     *
-     * Example:
-     *   /users?id=1
-     */
+    /* Preserve the existing relative-target behavior. */
     if (url[0] == '/')
     {
-        req->path = bb_strdup(url);
+        const char *fragment = strchr(url, '#');
+        req->path = _bb_copy_range(url, fragment ? fragment : url + strlen(url));
         return;
     }
 
     const char *scheme_end = strstr(url, "://");
-
     if (!scheme_end)
     {
-        req->path = bb_strdup(url);
+        /* A relative request target is not an absolute network URL. */
+        const char *fragment = strchr(url, '#');
+        req->path = _bb_copy_range(url, fragment ? fragment : url + strlen(url));
         return;
     }
 
-    /*
-     * Scheme
-     */
-    {
-        size_t len = (size_t)(scheme_end - url);
+    if (scheme_end == url) return;
+    req->scheme = _bb_copy_range(url, scheme_end);
+    if (!req->scheme) return;
+    for (char *p = req->scheme; *p; ++p)
+        *p = (char)tolower((unsigned char)*p);
 
-        req->scheme = malloc(len + 1);
-
-        memcpy(req->scheme, url, len);
-        req->scheme[len] = '\0';
-    }
-
-    if (strcmp(req->scheme, "https") == 0)
-    {
+    if (strcmp(req->scheme, "http") == 0)
+        req->port = 80;
+    else if (strcmp(req->scheme, "https") == 0)
         req->port = 443;
+    else
+    {
+        free(req->scheme);
+        req->scheme = NULL;
+        return;
     }
 
     const char *authority = scheme_end + 3;
+    const char *authority_end = authority + strcspn(authority, "/?#");
+    if (authority == authority_end || memchr(authority, '@', (size_t)(authority_end - authority)))
+        goto invalid;
 
-    const char *path_start = strchr(authority, '/');
+    const char *host_begin = authority;
+    const char *host_end = authority_end;
+    const char *port_begin = NULL;
 
-    /*
-     * Host only:
-     * http://example.com
-     */
-    if (!path_start)
+    if (*host_begin == '[')
     {
-        path_start = authority + strlen(authority);
-
-        req->path = bb_strdup("/");
+        const char *close = memchr(host_begin + 1, ']', (size_t)(authority_end - host_begin - 1));
+        if (!close || close == host_begin + 1) goto invalid;
+        host_begin++;
+        host_end = close;
+        char *ipv6_literal = _bb_copy_range(host_begin, host_end);
+        if (!ipv6_literal) goto invalid;
+        struct in6_addr parsed_ipv6;
+        int valid_ipv6 = inet_pton(AF_INET6, ipv6_literal, &parsed_ipv6) == 1;
+        free(ipv6_literal);
+        if (!valid_ipv6) goto invalid;
+        if (close + 1 < authority_end)
+        {
+            if (close[1] != ':') goto invalid;
+            port_begin = close + 2;
+        }
     }
     else
     {
-        req->path = bb_strdup(path_start);
-    }
-
-    /*
-     * Host[:port]
-     */
-    const char *host_end = path_start;
-
-    const char *colon = NULL;
-
-    for (const char *p = authority; p < host_end; p++)
-    {
-        if (*p == ':')
+        const char *colon = memchr(authority, ':', (size_t)(authority_end - authority));
+        if (colon)
         {
-            colon = p;
-            break;
+            /* Unbracketed IPv6 literals are ambiguous and rejected. */
+            if (memchr(colon + 1, ':', (size_t)(authority_end - colon - 1))) goto invalid;
+            host_end = colon;
+            port_begin = colon + 1;
         }
     }
 
-    if (colon)
+    if (!_bb_valid_hostname(host_begin, (size_t)(host_end - host_begin))) goto invalid;
+    req->host = _bb_copy_range(host_begin, host_end);
+    if (!req->host) goto invalid;
+
+    if (port_begin)
     {
-        size_t host_len = (size_t)(colon - authority);
+        if (port_begin >= authority_end) goto invalid;
+        for (const char *p = port_begin; p < authority_end; ++p)
+            if (!isdigit((unsigned char)*p)) goto invalid;
+        errno = 0;
+        char *endptr = NULL;
+        long port = strtol(port_begin, &endptr, 10);
+        if (errno || endptr != authority_end || port < 1 || port > 65535) goto invalid;
+        req->port = (int)port;
+    }
 
-        req->host = malloc(host_len + 1);
-
-        memcpy(req->host, authority, host_len);
-        req->host[host_len] = '\0';
-
-        req->port = atoi(colon + 1);
+    /* Fragments are client-side only; query-only targets need a leading '/'. */
+    const char *target = authority_end;
+    const char *fragment = strchr(target, '#');
+    const char *target_end = fragment ? fragment : url + strlen(url);
+    if (target == target_end)
+        req->path = bb_strdup("/");
+    else if (*target == '?')
+    {
+        size_t length = (size_t)(target_end - target);
+        req->path = malloc(length + 2);
+        if (req->path)
+        {
+            req->path[0] = '/';
+            memcpy(req->path + 1, target, length);
+            req->path[length + 1] = '\0';
+        }
     }
     else
-    {
-        size_t host_len = (size_t)(host_end - authority);
+        req->path = _bb_copy_range(target, target_end);
 
-        req->host = malloc(host_len + 1);
+    if (!req->path) goto invalid;
+    return;
 
-        memcpy(req->host, authority, host_len);
-        req->host[host_len] = '\0';
-    }
+invalid:
+    free(req->scheme); req->scheme = NULL;
+    free(req->host); req->host = NULL;
+    free(req->path); req->path = NULL;
+    req->port = -1;
 }
 
 const char *bb_client_request_get_url(bb_client_request_t *req)
