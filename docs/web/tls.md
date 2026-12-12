@@ -173,7 +173,7 @@ bb_server_add_websocket(server, "/echo", echo_handler);
 
 A browser or client would connect to this endpoint with `wss://host:8443/echo`.
 
-> **Note:** outbound client-side TLS (an app calling `bb_websocket_connect()` with a `wss://` URL, or an HTTPS `bb_client_t`) is not implemented yet — only the server/accept side. `bb_client_t` and `bb_websocket_connect()` remain plain-TCP (`http://`/`ws://`) for now.
+> **Note:** outbound client-side TLS is being implemented incrementally. The internal OpenSSL client context and per-connection TLS transport primitives now exist, including peer-chain verification, hostname/IP identity verification, and DNS SNI. They are not yet wired into `bb_client_t` or `bb_websocket_connect()`: those APIs still use plain TCP. The client handshake state machine and HTTPS request integration are subsequent implementation phases.
 
 ---
 
@@ -259,7 +259,7 @@ The following are intentionally not part of this feature set:
 - Certificate authority management or automatic provisioning (ACME/Let's Encrypt)
 - Client certificate authentication (mTLS)
 - Custom cipher negotiation or other application-level TLS tuning beyond secure defaults
-- Outbound/client-side TLS (`bb_client_t` over HTTPS, `bb_websocket_connect()` over `wss://`)
+- Outbound TLS integration into `bb_client_t` and `bb_websocket_connect()` (in progress)
 
 ---
 
