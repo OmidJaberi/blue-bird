@@ -84,12 +84,20 @@ typedef struct bb_tls_context bb_tls_context_t;
  * secure defaults, and fails loudly (never at first-connection time)
  * if anything is wrong. */
 bb_tls_context_t *bb_tls_context_create_server(const bb_tls_config_t *config, bb_error_t *out_err);
+/* Creates a reusable client context with mandatory peer verification. The
+ * returned context may be shared by multiple outbound TLS transports. */
+bb_tls_context_t *bb_tls_context_create_client(const bb_tls_client_config_t *config, bb_error_t *out_err);
 void bb_tls_context_destroy(bb_tls_context_t *ctx);
 
 /* One TLS/TCP transport per accepted connection, sharing the server's
  * SSL_CTX. Begins in the "server, handshake not started" state; the
  * first bb_transport_handshake() call drives SSL_accept(). */
 bb_transport_t *bb_transport_create_tls_server(bb_socket_t fd, bb_tls_context_t *ctx);
+
+/* One TLS/TCP transport per outbound connection, sharing a client context.
+ * `hostname` is used for certificate identity verification and, for DNS
+ * names, SNI. The socket must already be connected and nonblocking. */
+bb_transport_t *bb_transport_create_tls_client(bb_socket_t fd, bb_tls_context_t *ctx, const char *hostname);
 
 
 #ifdef __cplusplus

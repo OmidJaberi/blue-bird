@@ -26,6 +26,22 @@ typedef struct {
     const char *private_key_file;
 } bb_tls_config_t;
 
+
+/*
+ * Client-side TLS trust configuration.
+ *
+ * Peer verification is always enabled. If both fields are NULL, OpenSSL's
+ * configured system trust locations are loaded. If either field is supplied,
+ * the supplied CA file and/or directory are loaded instead. The paths are
+ * consumed while the TLS context is created; callers do not need to keep the
+ * strings alive afterwards. There is intentionally no insecure-verification
+ * switch in this API.
+ */
+typedef struct {
+    const char *ca_file;
+    const char *ca_path;
+} bb_tls_client_config_t;
+
 /*
  * Populate `out_tls_config` from a config object, as loaded by
  * bb_config_load_env()/bb_config_load_json() (blue-bird/utils/bb_config.h).
