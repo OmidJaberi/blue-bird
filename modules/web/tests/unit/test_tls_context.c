@@ -9,6 +9,11 @@
 #include <string.h>
 
 #if defined(BB_WITH_TLS)
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#endif
+
+#if defined(BB_WITH_TLS)
 
 #if defined(_WIN32)
 #define _BB_NULL_REDIRECT ">NUL 2>&1"
@@ -57,7 +62,8 @@ static void _generate_fixtures(void)
 
     snprintf(cmd, sizeof(cmd),
         "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s "
-        "-days 1 -nodes -subj \"/CN=localhost\" " _BB_NULL_REDIRECT,
+        "-days 1 -nodes -subj \"/CN=localhost\" "
+        "-addext \"subjectAltName=DNS:localhost,IP:127.0.0.1\" " _BB_NULL_REDIRECT,
         g_valid_key, g_valid_cert);
     _run(cmd);
 
@@ -244,6 +250,139 @@ static void tls_transport_create_test(void)
     bb_tls_context_destroy(ctx);
 }
 
+static void tls_client_context_valid_test(void)
+{
+    printf("\tTesting TLS client context with an explicit trust anchor...\n");
+
+    bb_tls_client_config_t config = {
+        .ca_file = g_valid_cert,
+        .ca_path = NULL,
+    };
+
+    bb_error_t err;
+    bb_tls_context_t *ctx = bb_tls_context_create_client(&config, &err);
+    BB_ASSERT(ctx != NULL);
+    BB_ASSERT(err.code == BB_OK);
+    bb_tls_context_destroy(ctx);
+}
+
+static void tls_client_context_invalid_ca_test(void)
+{
+    printf("\tTesting TLS client context rejects a missing CA file...\n");
+
+    bb_tls_client_config_t config = {
+        .ca_file = g_missing_path,
+        .ca_path = NULL,
+    };
+
+    bb_error_t err;
+    bb_tls_context_t *ctx = bb_tls_context_create_client(&config, &err);
+    BB_ASSERT(ctx == NULL);
+    BB_ASSERT(err.code == BB_ERR_TLS_CONFIG);
+}
+
+static int _client_handshake_with_test_server(const char *hostname, int expect_success)
+{
+    bb_socket_t fds[2];
+    BB_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    BB_ASSERT(bb_socket_set_nonblocking(fds[0]) == 0);
+    BB_ASSERT(bb_socket_set_nonblocking(fds[1]) == 0);
+
+    SSL_CTX *server_ctx = SSL_CTX_new(TLS_server_method());
+    BB_ASSERT(server_ctx != NULL);
+    BB_ASSERT(SSL_CTX_use_certificate_chain_file(server_ctx, g_valid_cert) == 1);
+    BB_ASSERT(SSL_CTX_use_PrivateKey_file(server_ctx, g_valid_key, SSL_FILETYPE_PEM) == 1);
+
+    SSL *server_ssl = SSL_new(server_ctx);
+    BB_ASSERT(server_ssl != NULL);
+    BB_ASSERT(SSL_set_fd(server_ssl, (int)fds[1]) == 1);
+    SSL_set_accept_state(server_ssl);
+
+    bb_tls_client_config_t client_config = { .ca_file = g_valid_cert, .ca_path = NULL };
+    bb_error_t err;
+    bb_tls_context_t *client_ctx = bb_tls_context_create_client(&client_config, &err);
+    BB_ASSERT(client_ctx != NULL);
+
+    bb_transport_t *client_transport = bb_transport_create_tls_client(fds[0], client_ctx, hostname);
+    BB_ASSERT(client_transport != NULL);
+
+    int server_done = 0;
+    int client_done = 0;
+    int client_failed = 0;
+
+    /* Both ends are nonblocking. Alternating handshake attempts advances
+     * the socketpair without threads, sleeps, or timing assumptions. */
+    for (int i = 0; i < 1000 && (!client_failed && (!client_done || !server_done)); ++i)
+    {
+        if (!server_done)
+        {
+            ERR_clear_error();
+            int ret = SSL_do_handshake(server_ssl);
+            if (ret == 1)
+                server_done = 1;
+            else
+            {
+                int ssl_err = SSL_get_error(server_ssl, ret);
+                BB_ASSERT(ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE ||
+                          ssl_err == SSL_ERROR_WANT_ACCEPT || ssl_err == SSL_ERROR_WANT_CONNECT);
+            }
+        }
+
+        if (!client_done && !client_failed)
+        {
+            bb_transport_status_t status = bb_transport_handshake(client_transport);
+            if (status == BB_TRANSPORT_OK)
+                client_done = 1;
+            else if (status == BB_TRANSPORT_ERROR || status == BB_TRANSPORT_CLOSED)
+                client_failed = 1;
+            else
+                BB_ASSERT(status == BB_TRANSPORT_WANT_READ || status == BB_TRANSPORT_WANT_WRITE);
+        }
+    }
+
+    int success = client_done && server_done;
+    if (expect_success)
+    {
+        BB_ASSERT(success);
+        const char *sni = SSL_get_servername(server_ssl, TLSEXT_NAMETYPE_host_name);
+        if (strcmp(hostname, "localhost") == 0)
+            BB_ASSERT(sni != NULL && strcmp(sni, "localhost") == 0);
+        else
+            BB_ASSERT(sni == NULL); /* IP literals must not be sent as SNI. */
+    }
+    else
+    {
+        BB_ASSERT(client_failed);
+        BB_ASSERT(!client_done);
+    }
+
+    bb_transport_destroy(client_transport);
+    SSL_free(server_ssl);
+    SSL_CTX_free(server_ctx);
+    bb_socket_close(fds[0]);
+    bb_socket_close(fds[1]);
+    bb_tls_context_destroy(client_ctx);
+    return success;
+}
+
+static void tls_client_transport_verified_handshake_test(void)
+{
+    printf("\tTesting outbound TLS handshake, CA verification, and SNI...\n");
+    BB_ASSERT(_client_handshake_with_test_server("localhost", 1) == 1);
+}
+
+static void tls_client_transport_hostname_mismatch_test(void)
+{
+    printf("\tTesting outbound TLS rejects a hostname mismatch...\n");
+    BB_ASSERT(_client_handshake_with_test_server("wrong.example", 0) == 0);
+}
+
+static void tls_client_transport_ip_identity_test(void)
+{
+    printf("\tTesting outbound TLS verifies an IP SAN without SNI...\n");
+    BB_ASSERT(_client_handshake_with_test_server("127.0.0.1", 1) == 1);
+}
+
 #else /* !defined(BB_WITH_TLS) */
 
 static void tls_context_unsupported_build_test(void)
@@ -264,6 +403,12 @@ static void tls_context_unsupported_build_test(void)
     /* Must also fail gracefully with a NULL config, and never crash. */
     bb_tls_context_t *ctx2 = bb_tls_context_create_server(NULL, NULL);
     BB_ASSERT(ctx2 == NULL);
+
+    bb_tls_client_config_t client_config = { .ca_file = NULL, .ca_path = NULL };
+    bb_error_t client_err;
+    bb_tls_context_t *client_ctx = bb_tls_context_create_client(&client_config, &client_err);
+    BB_ASSERT(client_ctx == NULL);
+    BB_ASSERT(client_err.code == BB_ERR_TLS_UNSUPPORTED);
 
     /* destroy() on both a NULL and a (never-created) context must be
      * a safe no-op. */
@@ -288,6 +433,11 @@ int main(void)
     tls_context_invalid_private_key_test();
     tls_context_mismatched_certificate_key_test();
     tls_transport_create_test();
+    tls_client_context_valid_test();
+    tls_client_context_invalid_ca_test();
+    tls_client_transport_verified_handshake_test();
+    tls_client_transport_hostname_mismatch_test();
+    tls_client_transport_ip_identity_test();
 
     _cleanup_fixtures();
 #else
