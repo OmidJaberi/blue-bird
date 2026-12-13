@@ -313,6 +313,35 @@ static void connection_read_buffer_exactly_at_cap_test(void)
     bb_socket_close(fds[1]);
 }
 
+static void connection_write_is_blocked_during_tls_handshake_test(void)
+{
+    printf("\tTesting application writes are blocked during TLS handshake...\n");
+
+    bb_socket_t fds[2];
+    BB_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+
+    bb_connection_t *conn = bb_connection_create_non_blocking(fds[0]);
+    BB_ASSERT(conn != NULL);
+
+    char *message = malloc(6);
+    BB_ASSERT(message != NULL);
+    memcpy(message, "hello", 6);
+    BB_ASSERT(bb_connection_buffer_add(conn, message, 6) == 0);
+
+    conn->state = BB_CONNECTION_HANDSHAKE;
+    bb_error_t err = bb_connection_write(conn);
+    BB_ASSERT(err.code == BB_ERR_TLS_HANDSHAKE);
+    BB_ASSERT(conn->write_data != NULL);
+    BB_ASSERT(conn->write_data->write_offset == 0);
+
+    char received[8] = {0};
+    BB_ASSERT(recv(fds[1], received, sizeof(received), MSG_DONTWAIT) < 0);
+    BB_ASSERT(bb_socket_would_block());
+
+    bb_connection_destroy(conn);
+    bb_socket_close(fds[1]);
+}
+
 static void connection_closed_is_sticky_test(void)
 {
     printf("\tTesting closed state is sticky...\n");
@@ -347,6 +376,7 @@ int main(void)
     connection_read_buffer_exactly_at_cap_test();
     connection_read_closed_test();
     connection_write_closed_test();
+    connection_write_is_blocked_during_tls_handshake_test();
     connection_closed_is_sticky_test();
 
     printf("All connection tests passed.\n");
