@@ -1,4 +1,5 @@
 #include "transport/transport.h"
+#include "connection/connection.h"
 
 #include <blue-bird/error/assert.h>
 #include <blue-bird/error/error.h>
@@ -383,6 +384,56 @@ static void tls_client_transport_ip_identity_test(void)
     BB_ASSERT(_client_handshake_with_test_server("127.0.0.1", 1) == 1);
 }
 
+static void tls_connection_handshake_state_test(void)
+{
+    printf("\tTesting connection-level outbound TLS handshake state...\n");
+
+    bb_tls_config_t server_config = {
+        .certificate_file = g_valid_cert,
+        .private_key_file = g_valid_key,
+    };
+    bb_error_t err;
+    bb_tls_context_t *server_ctx = bb_tls_context_create_server(&server_config, &err);
+    BB_ASSERT(server_ctx != NULL);
+
+    bb_tls_client_config_t client_config = { .ca_file = g_valid_cert, .ca_path = NULL };
+    bb_tls_context_t *client_ctx = bb_tls_context_create_client(&client_config, &err);
+    BB_ASSERT(client_ctx != NULL);
+
+    bb_socket_t fds[2];
+    BB_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    bb_connection_t *client = bb_connection_create_non_blocking(fds[0]);
+    bb_connection_t *server = bb_connection_create_non_blocking(fds[1]);
+    BB_ASSERT(client != NULL && server != NULL);
+
+    BB_ASSERT(bb_connection_upgrade_to_tls_client(client, client_ctx, "localhost") == 0);
+    BB_ASSERT(client->state == BB_CONNECTION_HANDSHAKE);
+    BB_ASSERT(client->read_io_hint == BB_CONN_IO_NEED_WRITE);
+    BB_ASSERT(bb_connection_upgrade_to_tls(server, server_ctx) == 0);
+
+    char *application_data = malloc(5);
+    BB_ASSERT(application_data != NULL);
+    memcpy(application_data, "test", 5);
+    BB_ASSERT(bb_connection_buffer_add(client, application_data, 5) == 0);
+    BB_ASSERT(bb_connection_write(client).code == BB_ERR_TLS_HANDSHAKE);
+    BB_ASSERT(client->write_data != NULL && client->write_data->write_offset == 0);
+
+    for (int i = 0; i < 1000 &&
+         (client->state != BB_CONNECTION_READING || server->state != BB_CONNECTION_READING); ++i)
+    {
+        BB_ASSERT(!BB_FAILED(bb_connection_read(client)));
+        BB_ASSERT(!BB_FAILED(bb_connection_read(server)));
+    }
+
+    BB_ASSERT(client->state == BB_CONNECTION_READING);
+    BB_ASSERT(server->state == BB_CONNECTION_READING);
+
+    bb_connection_destroy(client);
+    bb_connection_destroy(server);
+    bb_tls_context_destroy(client_ctx);
+    bb_tls_context_destroy(server_ctx);
+}
+
 #else /* !defined(BB_WITH_TLS) */
 
 static void tls_context_unsupported_build_test(void)
@@ -419,6 +470,7 @@ static void tls_context_unsupported_build_test(void)
 
 int main(void)
 {
+    bb_platform_net_init(); /* Ignore SIGPIPE from best-effort TLS close_notify. */
     printf("Testing TLS context...\n");
 
 #if defined(BB_WITH_TLS)
@@ -438,6 +490,7 @@ int main(void)
     tls_client_transport_verified_handshake_test();
     tls_client_transport_hostname_mismatch_test();
     tls_client_transport_ip_identity_test();
+    tls_connection_handshake_state_test();
 
     _cleanup_fixtures();
 #else
