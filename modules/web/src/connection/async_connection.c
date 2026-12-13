@@ -381,7 +381,11 @@ static void _bb_read_task_step(bb_task_t *task, bb_async_connection_t *async_con
 
     bb_connection_t *conn = async_conn->connection;
 
-    bb_error_t err = bb_connection_read(conn);
+    bb_error_t err = bb_connection_complete_connect(conn);
+    if (!BB_FAILED(err))
+    {
+        err = bb_connection_read(conn);
+    }
     if (BB_FAILED(err))
     {
         switch (err.code)
@@ -471,7 +475,11 @@ bb_error_t bb_async_connection_create_read_task(bb_async_connection_t *async_con
         return BB_SUCCESS();
     }
 
-    bb_task_t *task = bb_runtime_watch_fd_ex(async_conn->runtime, async_conn->connection->fd, BB_EVENT_READ, BB_WATCH_PERSISTENT, &(bb_task_config_t) {
+    int initial_events = (async_conn->connection->state == BB_CONNECTION_HANDSHAKE &&
+                          async_conn->connection->read_io_hint == BB_CONN_IO_NEED_WRITE)
+                             ? BB_EVENT_WRITE
+                             : BB_EVENT_READ;
+    bb_task_t *task = bb_runtime_watch_fd_ex(async_conn->runtime, async_conn->connection->fd, initial_events, BB_WATCH_PERSISTENT, &(bb_task_config_t) {
         .run = _bb_read_task,
         .userdata = async_conn,
         .cleanup = _bb_read_task_cleanup
@@ -483,7 +491,7 @@ bb_error_t bb_async_connection_create_read_task(bb_async_connection_t *async_con
     }
 
     async_conn->read_task = task;
-    async_conn->read_watch_events = BB_EVENT_READ;
+    async_conn->read_watch_events = initial_events;
 
     return BB_SUCCESS();
 }

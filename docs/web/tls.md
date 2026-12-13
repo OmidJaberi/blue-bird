@@ -173,7 +173,7 @@ bb_server_add_websocket(server, "/echo", echo_handler);
 
 A browser or client would connect to this endpoint with `wss://host:8443/echo`.
 
-> **Note:** outbound client-side TLS is being implemented incrementally. The internal OpenSSL client context and per-connection TLS transport primitives now exist, including peer-chain verification, hostname/IP identity verification, and DNS SNI. They are not yet wired into `bb_client_t` or `bb_websocket_connect()`: those APIs still use plain TCP. The client handshake state machine and HTTPS request integration are subsequent implementation phases.
+> **Note:** outbound client-side TLS is being implemented incrementally. The internal OpenSSL client context and per-connection TLS transport primitives now exist, including peer-chain verification, hostname/IP identity verification, and DNS SNI. The connection layer can now enter an outbound TLS handshake state, complete a pending nonblocking TCP connect first, and drive the handshake through the async read task. The poller direction follows OpenSSL's `WANT_READ`/`WANT_WRITE` result, and application writes are rejected until the handshake completes. These primitives are not yet wired into `bb_client_t` or `bb_websocket_connect()`: those APIs still use plain TCP. HTTPS/WSS URL selection and request integration are the next phase.
 
 ---
 
@@ -231,6 +231,14 @@ typedef enum {
 ```
 
 The async connection layer watches for a direction mismatch and, instead of busy-looping, flips which poller event its read/write task is registered for — waiting on `WRITE` for a read that needs it, or `READ` for a write that needs it — and resumes the original operation once that readiness fires.
+
+## Outbound Client Handshake State
+
+The internal connection layer exposes `bb_connection_upgrade_to_tls_client()` for attaching a client TLS transport to a nonblocking TCP connection. It accepts the verified TLS client context and the original hostname (used for certificate identity verification and SNI). The connection enters `BB_CONNECTION_HANDSHAKE` and starts with a write-readiness hint so the async driver can send the ClientHello.
+
+Create the async read task after the upgrade. It initially watches for write readiness, checks `SO_ERROR` to finish a pending TCP connect, and then calls the transport handshake. Subsequent `WANT_READ`/`WANT_WRITE` results switch the watched event without spinning. The read callback does not receive application data until the handshake succeeds. `bb_connection_write()` rejects application writes while the connection remains in the handshake state, preventing HTTP or WebSocket bytes from preceding the TLS handshake.
+
+This is an internal connection-layer capability in this phase; public HTTP and WebSocket clients do not select it automatically yet.
 
 ## Partial Writes & Backpressure
 

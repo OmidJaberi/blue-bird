@@ -508,6 +508,38 @@ int bb_connection_upgrade_to_tls(bb_connection_t *connection, bb_tls_context_t *
     return 0;
 }
 
+int bb_connection_upgrade_to_tls_client(
+    bb_connection_t *connection,
+    bb_tls_context_t *tls_ctx,
+    const char *hostname)
+{
+    if (!connection || !tls_ctx || !hostname || !*hostname ||
+        connection->state == BB_CONNECTION_CLOSED ||
+        connection->state == BB_CONNECTION_HANDSHAKE)
+    {
+        return -1;
+    }
+
+    bb_transport_t *tls_transport = bb_transport_create_tls_client(
+        connection->fd, tls_ctx, hostname);
+    if (!tls_transport)
+    {
+        return -1;
+    }
+
+    if (connection->transport)
+    {
+        bb_transport_destroy(connection->transport);
+    }
+
+    connection->transport = tls_transport;
+    connection->state = BB_CONNECTION_HANDSHAKE;
+    /* SSL_connect starts by emitting ClientHello; watch writability first. */
+    connection->read_io_hint = BB_CONN_IO_NEED_WRITE;
+    connection->write_io_hint = BB_CONN_IO_DEFAULT;
+    return 0;
+}
+
 bb_error_t bb_connection_read(bb_connection_t *connection)
 {
     if (!connection)
@@ -518,6 +550,19 @@ bb_error_t bb_connection_read(bb_connection_t *connection)
     if (connection->state == BB_CONNECTION_CLOSED)
     {
         return BB_ERROR(BB_ERR_CONNECTION_CLOSED, "Connection closed.");
+    }
+
+    /* Outbound TLS may be layered over a socket whose nonblocking TCP
+     * connect has not completed yet. The async driver invokes this only
+     * after the socket's initial writable notification. */
+    if (connection->connect_pending)
+    {
+        bb_error_t connect_err = bb_connection_complete_connect(connection);
+        if (BB_FAILED(connect_err))
+        {
+            connection->state = BB_CONNECTION_CLOSED;
+            return connect_err;
+        }
     }
 
     /* TLS handshake gates everything: HTTP/WebSocket parsing must never
@@ -639,6 +684,11 @@ bb_error_t bb_connection_write(bb_connection_t *connection)
     if (connection->state == BB_CONNECTION_CLOSED)
     {
         return BB_ERROR(BB_ERR_CONNECTION_CLOSED, "Connection closed.");
+    }
+
+    if (connection->state == BB_CONNECTION_HANDSHAKE)
+    {
+        return BB_ERROR(BB_ERR_TLS_HANDSHAKE, "Application data cannot be written before the TLS handshake completes.");
     }
 
     connection->write_io_hint = BB_CONN_IO_DEFAULT;

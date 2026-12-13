@@ -121,6 +121,20 @@ bb_error_t bb_connection_write(bb_connection_t *connection);
  */
 int bb_connection_upgrade_to_tls(bb_connection_t *connection, bb_tls_context_t *tls_ctx);
 
+/*
+ * Replaces the TCP transport with an outbound TLS transport. The hostname
+ * is used for certificate identity verification and SNI. The connection may
+ * still be completing its nonblocking TCP connect; the async read task will
+ * finish TCP connect before driving the TLS handshake.
+ *
+ * On success the connection enters BB_CONNECTION_HANDSHAKE and its initial
+ * handshake readiness hint is WRITE (the client must send ClientHello).
+ */
+int bb_connection_upgrade_to_tls_client(
+    bb_connection_t *connection,
+    bb_tls_context_t *tls_ctx,
+    const char *hostname);
+
 
 #ifdef __cplusplus
 }

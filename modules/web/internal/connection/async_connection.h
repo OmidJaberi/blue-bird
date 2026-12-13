@@ -80,6 +80,13 @@ bb_async_connection_t *bb_async_connection_accept(bb_runtime_t *runtime, bb_sock
 bb_async_connection_t *bb_async_connection_accept_tls(bb_runtime_t *runtime, bb_socket_t server_fd, bb_tls_context_t *tls_ctx);
 
 bb_async_connection_t *bb_async_connection_connect(bb_runtime_t *runtime, const char *host, const char *port_str);
+/*
+ * For outbound TLS, call bb_connection_upgrade_to_tls_client() on the
+ * returned connection before creating its read task. That task starts on
+ * WRITE readiness, completes a pending TCP connect, then drives SSL_connect;
+ * it switches to READ/WRITE as requested by the TLS transport. Its read_step
+ * callback is not invoked with application data until the handshake succeeds.
+ */
 void bb_async_connection_close(bb_async_connection_t *async_conn);
 
 bb_error_t bb_async_connection_create_write_task(bb_async_connection_t *async_conn, bb_async_callback_t success, bb_async_callback_t failure, void *userdata);
