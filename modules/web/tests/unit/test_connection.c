@@ -334,8 +334,11 @@ static void connection_write_is_blocked_during_tls_handshake_test(void)
     BB_ASSERT(conn->write_data != NULL);
     BB_ASSERT(conn->write_data->write_offset == 0);
 
+    /* Make the peer non-blocking using the cross-platform socket API. */
+    BB_ASSERT(bb_socket_set_nonblocking(fds[1]) == 0);
+
     char received[8] = {0};
-    BB_ASSERT(recv(fds[1], received, sizeof(received), MSG_DONTWAIT) < 0);
+    BB_ASSERT(recv(fds[1], received, sizeof(received), 0) < 0);
     BB_ASSERT(bb_socket_would_block());
 
     bb_connection_destroy(conn);
