@@ -135,6 +135,9 @@ int bb_connection_upgrade_to_tls_client(
     bb_tls_context_t *tls_ctx,
     const char *hostname);
 
+/* Drives one TLS handshake step. Intended for blocking client connections. */
+bb_error_t bb_connection_perform_tls_handshake(bb_connection_t *connection);
+
 
 #ifdef __cplusplus
 }

@@ -45,6 +45,7 @@ bb_client_t *bb_client_create_on_runtime(bb_runtime_t *runtime)
     client->runtime = runtime;
     client->http_parser = NULL;
     client->parsed_offset = 0;
+    client->tls_ctx = NULL;
     return client;
 }
 
@@ -60,6 +61,7 @@ void bb_client_destroy(bb_client_t *client)
     if (client->req) bb_request_destroy(client->req);
     if (client->res) bb_response_destroy(client->res);
     if (client->http_parser) bb_http_parser_destroy(client->http_parser);
+    if (client->tls_ctx) bb_tls_context_destroy(client->tls_ctx);
     free(client);
 }
 
@@ -103,6 +105,61 @@ bb_response_t *bb_client_get_response(bb_client_t *client)
     return client->res;
 }
 
+bb_error_t bb_client_set_tls_config(bb_client_t *client, const bb_tls_client_config_t *config)
+{
+    if (!client)
+        return BB_ERROR(BB_ERR_NULL, "Invalid client.");
+
+    bb_tls_context_t *replacement = NULL;
+    if (config)
+    {
+        bb_error_t err = BB_SUCCESS();
+        replacement = bb_tls_context_create_client(config, &err);
+        if (!replacement)
+            return BB_FAILED(err) ? err : BB_ERROR(BB_ERR_TLS_CONFIG, "Failed to create TLS client context.");
+    }
+
+    if (client->tls_ctx)
+        bb_tls_context_destroy(client->tls_ctx);
+    client->tls_ctx = replacement;
+    return BB_SUCCESS();
+}
+
+static bool _client_request_uses_tls(bb_client_t *client)
+{
+    const char *scheme = client ? bb_request_get_scheme(client->req) : NULL;
+    return scheme && strcmp(scheme, "https") == 0;
+}
+
+static bb_error_t _client_ensure_tls_context(bb_client_t *client)
+{
+    if (!_client_request_uses_tls(client) || client->tls_ctx)
+        return BB_SUCCESS();
+
+    bb_error_t err = BB_SUCCESS();
+    client->tls_ctx = bb_tls_context_create_client(NULL, &err);
+    if (!client->tls_ctx)
+        return BB_FAILED(err) ? err : BB_ERROR(BB_ERR_TLS_UNSUPPORTED, "Outbound TLS is unavailable.");
+
+    return BB_SUCCESS();
+}
+
+static bb_error_t _client_prepare_tls(bb_client_t *client, bb_connection_t *connection)
+{
+    if (!_client_request_uses_tls(client))
+        return BB_SUCCESS();
+
+    bb_error_t err = _client_ensure_tls_context(client);
+    if (BB_FAILED(err))
+        return err;
+
+    const char *host = bb_request_get_host(client->req);
+    if (!host || bb_connection_upgrade_to_tls_client(connection, client->tls_ctx, host) != 0)
+        return BB_ERROR(BB_ERR_TLS_HANDSHAKE, "Failed to initialize outbound TLS transport.");
+
+    return BB_SUCCESS();
+}
+
 // Sync Client:
 bb_error_t bb_client_connect(bb_client_t *client)
 {
@@ -119,6 +176,10 @@ bb_error_t bb_client_connect(bb_client_t *client)
         return BB_ERROR(BB_ERR_UNKNOWN, "Invalid host or port");
     }
 
+    bb_error_t tls_err = _client_ensure_tls_context(client);
+    if (BB_FAILED(tls_err))
+        return tls_err;
+
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
 
@@ -128,6 +189,22 @@ bb_error_t bb_client_connect(bb_client_t *client)
     {
         return BB_ERROR(BB_ERR_NETWORK, "Failed to create connection");
     }
+    tls_err = _client_prepare_tls(client, new_conn);
+    if (BB_FAILED(tls_err))
+    {
+        bb_connection_destroy(new_conn);
+        return tls_err;
+    }
+    if (new_conn->state == BB_CONNECTION_HANDSHAKE)
+    {
+        tls_err = bb_connection_perform_tls_handshake(new_conn);
+        if (BB_FAILED(tls_err))
+        {
+            bb_connection_destroy(new_conn);
+            return tls_err;
+        }
+    }
+
     if (client->connection)
     {
         bb_connection_destroy(client->connection);
@@ -144,10 +221,13 @@ bb_error_t bb_client_send(bb_client_t *client)
     if (!client->connection)
         return BB_ERROR(BB_ERR_UNKNOWN, "Client not connected");
 
-    char *buffer;
-    size_t length;
-    bb_request_serialize(client->req, &buffer, &length);
-    bb_connection_buffer_add(client->connection, buffer, length);
+    char *buffer = NULL;
+    size_t length = 0;
+    if (bb_request_serialize(client->req, &buffer, &length) != 0 || !buffer)
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "Failed to serialize HTTP request.");
+    if (bb_connection_buffer_add(client->connection, buffer, length) != 0)
+        return BB_ERROR(BB_ERR_ALLOC, "Failed to queue HTTP request.");
+
     bb_error_t err = bb_connection_write(client->connection);
     if (BB_FAILED(err))
     {
@@ -262,7 +342,10 @@ static void _client_after_write(bb_task_t *task, void *userdata)
 {
     (void) task;
     _bb_client_task_data_t *data = userdata;
-    bb_async_connection_create_read_task(data->client->async_conn, _client_read_step, _client_read_error, data);
+    bb_error_t err = bb_async_connection_create_read_task(
+        data->client->async_conn, _client_read_step, _client_read_error, data);
+    if (BB_FAILED(err))
+        _client_read_error(err, data);
 }
 
 static void _client_write_error(bb_task_t *task, void *userdata)
@@ -274,7 +357,39 @@ static void _client_write_error(bb_task_t *task, void *userdata)
     free(data);
 }
 
-bb_error_t _client_create_write_task(bb_client_t *client, bb_client_callback_t callback, void *userdata)
+static bb_error_t _client_create_write_task(bb_client_t *client, bb_client_callback_t callback, void *userdata);
+
+static bb_read_status_t _client_tls_handshake_step(void *userdata)
+{
+    _bb_client_task_data_t *data = userdata;
+    bb_async_connection_t *async_conn = data->client->async_conn;
+
+    /* The async read driver invokes this only after connection_read() has
+     * completed the handshake and moved the connection out of HANDSHAKE. */
+    if (!async_conn || !async_conn->connection ||
+        async_conn->connection->state == BB_CONNECTION_HANDSHAKE)
+        return (bb_read_status_t){ BB_READ_MORE, BB_SUCCESS() };
+
+    bb_async_connection_pause_read(async_conn);
+    bb_error_t err = _client_create_write_task(data->client, data->callback, data->userdata);
+    if (BB_FAILED(err))
+    {
+        data->callback(data->client, err, data->userdata);
+        bb_client_close(data->client);
+        free(data);
+    }
+    return (bb_read_status_t){ BB_READ_DONE, BB_SUCCESS() };
+}
+
+static void _client_tls_handshake_error(bb_error_t err, void *userdata)
+{
+    _bb_client_task_data_t *data = userdata;
+    data->callback(data->client, err, data->userdata);
+    bb_client_close(data->client);
+    free(data);
+}
+
+static bb_error_t _client_create_write_task(bb_client_t *client, bb_client_callback_t callback, void *userdata)
 {
     _bb_client_task_data_t *data = malloc(sizeof(*data));
     if (!data)
@@ -286,32 +401,92 @@ bb_error_t _client_create_write_task(bb_client_t *client, bb_client_callback_t c
     data->callback = callback;
     data->userdata = userdata;
 
-    char *buffer;
-    size_t length;
-    bb_request_serialize(client->req, &buffer, &length);
-    bb_connection_buffer_add(client->async_conn->connection, buffer, length);
+    char *buffer = NULL;
+    size_t length = 0;
+    if (bb_request_serialize(client->req, &buffer, &length) != 0 || !buffer)
+    {
+        free(data);
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "Failed to serialize HTTP request.");
+    }
+    if (bb_connection_buffer_add(client->async_conn->connection, buffer, length) != 0)
+    {
+        free(data);
+        return BB_ERROR(BB_ERR_ALLOC, "Failed to queue HTTP request.");
+    }
 
-    return bb_async_connection_create_write_task(client->async_conn, _client_after_write, _client_write_error, data);
+    bb_error_t err = bb_async_connection_create_write_task(
+        client->async_conn, _client_after_write, _client_write_error, data);
+    if (BB_FAILED(err))
+        free(data);
+    return err;
 }
 
 void bb_client_execute_async(bb_client_t *client, bb_client_callback_t callback, void *userdata)
 {
+    if (!client || !client->req || !callback)
+        return;
+
     const char *host = bb_request_get_host(client->req);
     int port = bb_request_get_port(client->req);
+    if (!host || !*host || port <= 0 || port > 65535)
+    {
+        callback(client, BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid host or port."), userdata);
+        return;
+    }
+
+    bb_error_t err = _client_ensure_tls_context(client);
+    if (BB_FAILED(err))
+    {
+        callback(client, err, userdata);
+        return;
+    }
+
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
 
     client->async_conn = bb_async_connection_connect(client->runtime, host, port_str);
-    if (!client->async_conn)
+    if (!client->async_conn || !client->async_conn->connection)
     {
         callback(client, BB_ERROR(BB_ERR_NETWORK, "Connection failed"), userdata);
         return;
     }
 
-    bb_error_t err = _client_create_write_task(client, callback, userdata);
+    err = _client_prepare_tls(client, client->async_conn->connection);
     if (BB_FAILED(err))
     {
         callback(client, err, userdata);
+        bb_client_close(client);
+        return;
+    }
+
+    if (client->async_conn->connection->state == BB_CONNECTION_HANDSHAKE)
+    {
+        _bb_client_task_data_t *data = malloc(sizeof(*data));
+        if (!data)
+        {
+            callback(client, BB_ERROR(BB_ERR_ALLOC, "Allocation failed"), userdata);
+            bb_client_close(client);
+            return;
+        }
+        data->client = client;
+        data->callback = callback;
+        data->userdata = userdata;
+        err = bb_async_connection_create_read_task(client->async_conn,
+            _client_tls_handshake_step, _client_tls_handshake_error, data);
+        if (BB_FAILED(err))
+        {
+            free(data);
+            callback(client, err, userdata);
+            bb_client_close(client);
+        }
+        return;
+    }
+
+    err = _client_create_write_task(client, callback, userdata);
+    if (BB_FAILED(err))
+    {
+        callback(client, err, userdata);
+        bb_client_close(client);
         return;
     }
 }

@@ -1,4 +1,5 @@
 #include "blue-bird/web/server.h"
+#include "blue-bird/web/client.h"
 #include "blue-bird/web/websocket/websocket.h"
 #include "blue-bird/utils/platform.h"
 
@@ -118,13 +119,9 @@ static void *server_thread(void *arg)
 /* ============================================================
  * Minimal raw TLS client helpers
  *
- * bb_client_t/bb_websocket_connect() are plain-TCP only (client-side
- * TLS is out of scope for this phase), so the test plays the part of
- * an HTTPS/WSS client by hand: connect a TCP socket, layer an OpenSSL
- * client SSL session over it, and speak raw HTTP/WebSocket bytes.
- * Verification is disabled here because the fixture certificate is
- * self-signed -- that's a property of this test's client, not of
- * anything Blue-Bird's server enables by default.
+ * Raw OpenSSL clients continue to exercise the server independently.
+ * Additional bb_client_t tests exercise integrated outbound HTTPS with
+ * the generated self-signed certificate explicitly configured as a CA.
  * ============================================================ */
 
 static bb_socket_t _connect_tcp(void)
@@ -191,6 +188,82 @@ static size_t _ssl_read_all(SSL *ssl, char *buf, size_t capacity)
 /* ============================================================
  * HTTPS tests
  * ============================================================ */
+
+static void https_bb_client_sync_test(void)
+{
+    printf("\tTesting bb_client_t synchronous GET over HTTPS...\n");
+
+    bb_client_t *client = bb_client_create();
+    BB_ASSERT(client != NULL);
+
+    bb_tls_client_config_t tls_config = { .ca_file = g_cert_path, .ca_path = NULL };
+    bb_error_t err = bb_client_set_tls_config(client, &tls_config);
+    BB_ASSERT(!BB_FAILED(err));
+
+    err = bb_client_get(client, "https://localhost:8443/");
+    BB_ASSERT(!BB_FAILED(err));
+    BB_ASSERT(bb_response_get_status(bb_client_get_response(client)) == 200);
+    BB_ASSERT(strcmp(bb_response_get_body(bb_client_get_response(client)), "Hello over TLS") == 0);
+
+    bb_client_destroy(client);
+}
+
+static bb_runtime_t *g_client_runtime = NULL;
+static bool g_async_client_succeeded = false;
+
+static void _https_async_client_callback(bb_client_t *client, bb_error_t err, void *userdata)
+{
+    (void)userdata;
+    if (!BB_FAILED(err) &&
+        bb_response_get_status(bb_client_get_response(client)) == 200 &&
+        strcmp(bb_response_get_body(bb_client_get_response(client)), "Hello over TLS") == 0)
+    {
+        g_async_client_succeeded = true;
+    }
+    bb_runtime_stop(g_client_runtime);
+}
+
+static void https_bb_client_async_test(void)
+{
+    printf("\tTesting bb_client_t asynchronous GET over HTTPS...\n");
+
+    g_client_runtime = bb_runtime_create();
+    BB_ASSERT(g_client_runtime != NULL);
+    g_async_client_succeeded = false;
+
+    bb_client_t *client = bb_client_create_on_runtime(g_client_runtime);
+    BB_ASSERT(client != NULL);
+
+    bb_tls_client_config_t tls_config = { .ca_file = g_cert_path, .ca_path = NULL };
+    bb_error_t err = bb_client_set_tls_config(client, &tls_config);
+    BB_ASSERT(!BB_FAILED(err));
+
+    bb_client_get_async(client, "https://127.0.0.1:8443/", _https_async_client_callback, NULL);
+    bb_runtime_run(g_client_runtime);
+
+    BB_ASSERT(g_async_client_succeeded);
+    bb_client_destroy(client);
+    bb_runtime_destroy(g_client_runtime);
+    g_client_runtime = NULL;
+}
+
+static void https_bb_client_rejects_hostname_mismatch_test(void)
+{
+    printf("\tTesting bb_client_t rejects an HTTPS hostname mismatch...\n");
+
+    bb_client_t *client = bb_client_create();
+    BB_ASSERT(client != NULL);
+
+    bb_tls_client_config_t tls_config = { .ca_file = g_cert_path, .ca_path = NULL };
+    bb_error_t err = bb_client_set_tls_config(client, &tls_config);
+    BB_ASSERT(!BB_FAILED(err));
+
+    err = bb_client_get(client, "https://127.0.0.2:8443/");
+    BB_ASSERT(BB_FAILED(err));
+    BB_ASSERT(err.code == BB_ERR_TLS_HANDSHAKE);
+
+    bb_client_destroy(client);
+}
 
 static void https_get_test(void)
 {
@@ -424,7 +497,8 @@ static void _generate_cert_fixture(void)
     char cmd[2048];
     snprintf(cmd, sizeof(cmd),
         "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s "
-        "-days 1 -nodes -subj \"/CN=localhost\" " _BB_NULL_REDIRECT,
+        "-days 1 -nodes -subj \"/CN=localhost\" "
+        "-addext \"subjectAltName=DNS:localhost,IP:127.0.0.1\" " _BB_NULL_REDIRECT,
         g_key_path, g_cert_path);
 
     BB_ASSERT(system(cmd) == 0);
@@ -458,6 +532,9 @@ int main(void)
         bb_usleep(10000);
     }
 
+    https_bb_client_sync_test();
+    https_bb_client_async_test();
+    https_bb_client_rejects_hostname_mismatch_test();
     https_get_test();
     https_post_body_test();
     https_large_response_test();
@@ -494,6 +571,15 @@ int main(void)
 
     BB_ASSERT(server == NULL);
     BB_ASSERT(err.code == BB_ERR_TLS_UNSUPPORTED);
+
+    /* HTTPS must fail as unsupported before attempting a TCP connection;
+     * it must never silently fall back to plaintext. */
+    bb_client_t *client = bb_client_create();
+    BB_ASSERT(client != NULL);
+    err = bb_client_get(client, "https://127.0.0.1:1/");
+    BB_ASSERT(BB_FAILED(err));
+    BB_ASSERT(err.code == BB_ERR_TLS_UNSUPPORTED);
+    bb_client_destroy(client);
 
     printf("HTTPS/WSS integration tests skipped (built without BB_WITH_TLS).\n");
     return 0;

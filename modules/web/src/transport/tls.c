@@ -25,6 +25,7 @@ struct bb_tls_context {
 
 typedef struct {
     SSL *ssl;
+    bool handshake_complete;
 } _bb_tls_transport_impl_t;
 
 /* --------------------------------------------------------------------- */
@@ -252,7 +253,10 @@ static bb_transport_status_t _bb_tls_handshake(bb_transport_t *transport)
     ERR_clear_error();
     int ret = SSL_do_handshake(impl->ssl);
     if (ret == 1)
+    {
+        impl->handshake_complete = true;
         return BB_TRANSPORT_OK;
+    }
 
     return _bb_tls_map_ssl_error(impl->ssl, ret);
 }
@@ -296,6 +300,12 @@ static bb_transport_status_t _bb_tls_write(bb_transport_t *transport, const void
 static bb_transport_status_t _bb_tls_shutdown(bb_transport_t *transport)
 {
     _bb_tls_transport_impl_t *impl = transport->impl;
+
+    /* A failed or not-yet-started handshake has no established TLS session
+     * to close. Calling SSL_shutdown() in that state produces a misleading
+     * OpenSSL "shutdown while in init" protocol error during cleanup. */
+    if (!impl->handshake_complete)
+        return BB_TRANSPORT_OK;
 
     ERR_clear_error();
     int ret = SSL_shutdown(impl->ssl);

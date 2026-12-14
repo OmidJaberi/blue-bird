@@ -540,6 +540,34 @@ int bb_connection_upgrade_to_tls_client(
     return 0;
 }
 
+bb_error_t bb_connection_perform_tls_handshake(bb_connection_t *connection)
+{
+    if (!connection || !connection->transport ||
+        connection->state != BB_CONNECTION_HANDSHAKE)
+    {
+        return BB_ERROR(BB_ERR_TLS_HANDSHAKE, "Connection is not awaiting a TLS handshake.");
+    }
+
+    bb_transport_status_t status = bb_transport_handshake(connection->transport);
+    switch (status)
+    {
+        case BB_TRANSPORT_OK:
+            connection->state = BB_CONNECTION_READING;
+            connection->read_io_hint = BB_CONN_IO_DEFAULT;
+            return BB_SUCCESS();
+        case BB_TRANSPORT_WANT_READ:
+        case BB_TRANSPORT_WANT_WRITE:
+            return BB_ERROR(BB_ERR_TLS_HANDSHAKE, "Blocking TLS handshake unexpectedly requires readiness polling.");
+        case BB_TRANSPORT_CLOSED:
+            connection->state = BB_CONNECTION_CLOSED;
+            return BB_ERROR(BB_ERR_CONNECTION_CLOSED, "Peer closed connection during TLS handshake.");
+        case BB_TRANSPORT_ERROR:
+        default:
+            connection->state = BB_CONNECTION_CLOSED;
+            return BB_ERROR(BB_ERR_TLS_HANDSHAKE, "TLS handshake failed.");
+    }
+}
+
 bb_error_t bb_connection_read(bb_connection_t *connection)
 {
     if (!connection)

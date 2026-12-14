@@ -9,6 +9,7 @@ extern "C" {
 #include "blue-bird/runtime/runtime.h"
 #include "blue-bird/web/http/request.h"
 #include "blue-bird/web/http/response.h"
+#include "blue-bird/web/tls.h"
 #include "blue-bird/error/error.h"
 
 typedef struct bb_client bb_client_t;
@@ -27,6 +28,11 @@ static inline bb_client_t *bb_client_create(void)
 
 bb_request_t *bb_client_get_request(bb_client_t *client);
 bb_response_t *bb_client_get_response(bb_client_t *client);
+
+/* Configure outbound HTTPS trust. Passing NULL restores system trust paths.
+ * The configuration is consumed immediately; the paths need not remain alive.
+ * HTTPS is rejected when Blue-Bird is built without TLS support. */
+bb_error_t bb_client_set_tls_config(bb_client_t *client, const bb_tls_client_config_t *config);
 
 // Sync Client:
 bb_error_t bb_client_connect(bb_client_t *client);
