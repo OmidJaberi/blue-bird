@@ -5,6 +5,7 @@
 #include "websocket/frame.h"
 #include "blue-bird/web/http/handler.h"
 #include "connection/async_connection.h"
+#include "transport/transport.h"
 #include "blue-bird/error/error.h"
 #include "blue-bird/runtime/runtime.h"
 
@@ -18,6 +19,7 @@ typedef enum {
 typedef struct bb_websocket {
     bb_runtime_t *runtime;
     bb_async_connection_t *async_conn;
+    bb_tls_context_t *tls_ctx;
     bb_websocket_mode_t mode;
     bb_ws_handler_cb handler; // message_cb
     void *message_userdata;

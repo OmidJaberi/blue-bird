@@ -486,6 +486,80 @@ static void wss_echo_test(void)
     SSL_CTX_free(ctx);
 }
 
+typedef struct
+{
+    bb_runtime_t *runtime;
+    bb_websocket_t *ws;
+    int connect_called;
+    int message_received;
+    bb_error_t connect_error;
+    char message[64];
+} wss_client_state_t;
+
+static void _wss_client_connected(bb_websocket_t *ws, bb_error_t err, void *userdata)
+{
+    wss_client_state_t *state = userdata;
+    state->connect_called = 1;
+    state->connect_error = err;
+    if (!BB_FAILED(err))
+    {
+        bb_error_t send_err = bb_websocket_send_text(ws, "hello from Blue-Bird");
+        if (BB_FAILED(send_err))
+            state->connect_error = send_err;
+    }
+}
+
+static wss_client_state_t *g_wss_client_state = NULL;
+
+static bb_error_t _wss_client_message(bb_websocket_t *ws, const bb_ws_message_t *message)
+{
+    (void)ws;
+    wss_client_state_t *state = g_wss_client_state;
+    if (state && bb_ws_message_get_type(message) == BB_WS_MESSAGE_TEXT)
+    {
+        const char *text = bb_ws_message_get_data(message);
+        snprintf(state->message, sizeof(state->message), "%s", text ? text : "");
+        state->message_received = 1;
+    }
+    return BB_SUCCESS();
+}
+
+static void wss_bb_websocket_client_test(void)
+{
+    printf("\tTesting Blue-Bird WSS client with verified TLS...\n");
+
+    wss_client_state_t state;
+    memset(&state, 0, sizeof(state));
+    state.runtime = bb_runtime_create();
+    BB_ASSERT(state.runtime != NULL);
+    bb_runtime_set_running(state.runtime);
+
+    state.ws = bb_websocket_create_on_runtime(state.runtime);
+    BB_ASSERT(state.ws != NULL);
+    g_wss_client_state = &state;
+    bb_websocket_set_message_callback(state.ws, _wss_client_message, NULL);
+
+    bb_tls_client_config_t tls_config = { .ca_file = g_cert_path };
+    bb_error_t err = bb_websocket_set_tls_config(state.ws, &tls_config);
+    BB_ASSERT(!BB_FAILED(err));
+
+    bb_websocket_connect(state.ws, "wss://127.0.0.1:8443/ws?source=test#ignored",
+                         _wss_client_connected, &state);
+
+    time_t deadline = time(NULL) + 8;
+    while (!state.message_received && time(NULL) <= deadline)
+        bb_runtime_tick(state.runtime);
+
+    BB_ASSERT(state.connect_called);
+    BB_ASSERT(!BB_FAILED(state.connect_error));
+    BB_ASSERT(state.message_received);
+    BB_ASSERT(strcmp(state.message, "hello from Blue-Bird") == 0);
+
+    bb_websocket_destroy(state.ws);
+    bb_runtime_destroy(state.runtime);
+    g_wss_client_state = NULL;
+}
+
 static void _generate_cert_fixture(void)
 {
     remove(g_tmp_dir); /* in case a stray file exists from a previous run */
@@ -541,6 +615,7 @@ int main(void)
     https_multiple_requests_one_connection_test();
     https_parser_error_test();
     wss_echo_test();
+    wss_bb_websocket_client_test();
 
     printf("HTTPS/WSS integration tests passed.\n");
 
@@ -557,9 +632,15 @@ int main(void)
 /* No OpenSSL in this build: there's no TLS server to talk to. Just
  * confirm the TLS server API fails loudly and predictably instead of
  * silently falling back to plaintext. */
+static void _wss_unsupported_callback(bb_websocket_t *ws, bb_error_t err, void *userdata)
+{
+    (void)ws;
+    *(bb_error_t *)userdata = err;
+}
+
 int main(void)
 {
-    printf("Testing HTTPS server creation on a build without BB_WITH_TLS...\n");
+    printf("Testing HTTPS/WSS APIs on a build without BB_WITH_TLS...\n");
 
     bb_tls_config_t config = {
         .certificate_file = "cert.pem",
@@ -580,6 +661,16 @@ int main(void)
     BB_ASSERT(BB_FAILED(err));
     BB_ASSERT(err.code == BB_ERR_TLS_UNSUPPORTED);
     bb_client_destroy(client);
+
+    bb_runtime_t *runtime = bb_runtime_create();
+    BB_ASSERT(runtime != NULL);
+    bb_websocket_t *ws = bb_websocket_create_on_runtime(runtime);
+    BB_ASSERT(ws != NULL);
+    bb_error_t ws_err = BB_SUCCESS();
+    bb_websocket_connect(ws, "wss://localhost:1/", _wss_unsupported_callback, &ws_err);
+    BB_ASSERT(ws_err.code == BB_ERR_TLS_UNSUPPORTED);
+    bb_websocket_destroy(ws);
+    bb_runtime_destroy(runtime);
 
     printf("HTTPS/WSS integration tests skipped (built without BB_WITH_TLS).\n");
     return 0;

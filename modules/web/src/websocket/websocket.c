@@ -26,138 +26,200 @@ typedef struct {
     void *connect_userdata;
     bb_http_parser_t *http_parser;
     size_t parsed_offset;
+    char expected_accept[64];
+    char *request;
+    size_t request_length;
 } _bb_ws_client_task_data_t;
 
-static int _parse_ws_url(const char *url, char **host, int *port, char **path)
+static int _parse_ws_url(const char *url, char **host, int *port, char **path, bool *use_tls)
 {
-    if (!url || !host || !port || !path)
+    if (!url || !host || !port || !path || !use_tls)
         return -1;
 
     *host = NULL;
     *path = NULL;
     *port = 0;
+    *use_tls = false;
 
-    const char *scheme = strstr(url, "://");
-    const char *authority = scheme ? scheme + 3 : url;
-
-    int default_port = 80;
-
-    if (scheme)
+    /* URL components are copied into the HTTP request line and Host header.
+     * Reject raw controls/whitespace so they cannot inject additional fields. */
+    for (const unsigned char *p = (const unsigned char *)url; *p; ++p)
     {
-        size_t scheme_len = (size_t)(scheme - url);
-
-        if (scheme_len == 3 && strncmp(url, "wss", 3) == 0)
-            default_port = 443;
-        else if (scheme_len != 2 || strncmp(url, "ws", 2) != 0)
+        if (*p <= 0x20 || *p == 0x7f)
             return -1;
     }
 
-    /* Find beginning of path */
-    const char *slash = strchr(authority, '/');
-
-    if (slash)
+    const char *authority = url;
+    int default_port = 80;
+    const char *scheme = strstr(url, "://");
+    if (scheme)
     {
-        *path = bb_strdup(slash);
-    }
-    else
-    {
-        slash = authority + strlen(authority);
-        *path = bb_strdup("/");
+        size_t scheme_len = (size_t)(scheme - url);
+        if (scheme_len == 2 && bb_strncasecmp(url, "ws", 2) == 0)
+        {
+            default_port = 80;
+        }
+        else if (scheme_len == 3 && bb_strncasecmp(url, "wss", 3) == 0)
+        {
+            default_port = 443;
+            *use_tls = true;
+        }
+        else
+        {
+            return -1;
+        }
+        authority = scheme + 3;
     }
 
-    if (!*path)
-        return -1;
+    const char *authority_end = authority + strcspn(authority, "/?#");
+    if (authority_end == authority || memchr(authority, '@', (size_t)(authority_end - authority)))
+        return -1; /* Empty authority and userinfo are not accepted. */
 
-    const char *host_begin;
-    const char *host_end;
+    const char *host_begin = authority;
+    const char *host_end = NULL;
     const char *port_begin = NULL;
 
     if (*authority == '[')
     {
-        /* IPv6 */
-        const char *rb = memchr(authority, ']', (size_t)(slash - authority));
-        if (!rb)
+        const char *rb = memchr(authority, ']', (size_t)(authority_end - authority));
+        if (!rb || rb == authority + 1)
             goto error;
-
         host_begin = authority + 1;
         host_end = rb;
-
-        if (rb + 1 < slash)
+        if (rb + 1 < authority_end)
         {
             if (rb[1] != ':')
                 goto error;
-
             port_begin = rb + 2;
         }
     }
     else
     {
-        host_begin = authority;
-
-        const char *colon = memchr(authority, ':', (size_t)(slash - authority));
-
+        const char *colon = memchr(authority, ':', (size_t)(authority_end - authority));
         if (colon)
         {
+            /* Unbracketed IPv6 literals are ambiguous and rejected. */
+            if (memchr(colon + 1, ':', (size_t)(authority_end - colon - 1)))
+                goto error;
             host_end = colon;
             port_begin = colon + 1;
         }
         else
         {
-            host_end = slash;
+            host_end = authority_end;
         }
     }
 
-    if (host_end <= host_begin)
+    if (!host_end || host_end <= host_begin)
         goto error;
 
     size_t host_len = (size_t)(host_end - host_begin);
-
     *host = malloc(host_len + 1);
-
     if (!*host)
         goto error;
-
     memcpy(*host, host_begin, host_len);
     (*host)[host_len] = '\0';
+    if (host_len > 253)
+        goto error;
 
     if (port_begin)
     {
-        size_t port_len = (size_t)(slash - port_begin);
-
+        size_t port_len = (size_t)(authority_end - port_begin);
         if (port_len == 0 || port_len > 5)
             goto error;
-
         char port_buf[6];
-
         memcpy(port_buf, port_begin, port_len);
         port_buf[port_len] = '\0';
-
-        char *endptr;
-
+        for (size_t i = 0; i < port_len; ++i)
+            if (port_buf[i] < '0' || port_buf[i] > '9')
+                goto error;
+        char *endptr = NULL;
         errno = 0;
-        long p = strtol(port_buf, &endptr, 10);
-
-        if (errno || *endptr != '\0' || p < 1 || p > 65535)
+        long parsed = strtol(port_buf, &endptr, 10);
+        if (errno || !endptr || *endptr || parsed < 1 || parsed > 65535)
             goto error;
-
-        *port = (int)p;
+        *port = (int)parsed;
     }
     else
     {
         *port = default_port;
     }
 
+    const char *target = authority_end;
+    const char *fragment = strchr(target, '#');
+    const char *target_end = fragment ? fragment : url + strlen(url);
+    if (target == target_end || *target == '#')
+    {
+        *path = bb_strdup("/");
+    }
+    else if (*target == '?')
+    {
+        size_t query_len = (size_t)(target_end - target);
+        *path = malloc(query_len + 2);
+        if (*path)
+        {
+            (*path)[0] = '/';
+            memcpy(*path + 1, target, query_len);
+            (*path)[query_len + 1] = '\0';
+        }
+    }
+    else
+    {
+        size_t target_len = (size_t)(target_end - target);
+        *path = malloc(target_len + 1);
+        if (*path)
+        {
+            memcpy(*path, target, target_len);
+            (*path)[target_len] = '\0';
+        }
+    }
+
+    if (!*path)
+        goto error;
     return 0;
 
 error:
     free(*host);
     free(*path);
-
     *host = NULL;
     *path = NULL;
     *port = 0;
-
+    *use_tls = false;
     return -1;
+}
+
+static const char *_ws_response_header(const bb_http_response_t *response, const char *name)
+{
+    if (!response || !name)
+        return NULL;
+    for (size_t i = 0; i < response->header_count; ++i)
+    {
+        if (bb_strcasecmp(response->headers[i].name, name) == 0)
+            return response->headers[i].value;
+    }
+    return NULL;
+}
+
+static bool _ws_header_has_token(const char *value, const char *token)
+{
+    if (!value || !token)
+        return false;
+    size_t token_len = strlen(token);
+    while (*value)
+    {
+        while (*value == ' ' || *value == '\t' || *value == ',')
+            ++value;
+        const char *end = value;
+        while (*end && *end != ',')
+            ++end;
+        const char *trimmed_end = end;
+        while (trimmed_end > value && (trimmed_end[-1] == ' ' || trimmed_end[-1] == '\t'))
+            --trimmed_end;
+        if ((size_t)(trimmed_end - value) == token_len && bb_strncasecmp(value, token, token_len) == 0)
+            return true;
+        value = *end ? end + 1 : end;
+    }
+    return false;
 }
 
 /* See bb_websocket_t: callbacks may destroy the websocket that dispatched
@@ -213,13 +275,28 @@ static bb_read_status_t _bb_ws_handshake_read_step(void *userdata)
     if (status == BB_HTTP_PARSE_ERROR)
         return (bb_read_status_t){ .result = BB_READ_ERROR, .err = BB_ERROR(BB_ERR_BAD_REQUEST, bb_http_parser_error(data->http_parser)) };
 
+    const bb_http_response_t *response = bb_http_parser_get_response(data->http_parser);
+    const char *upgrade = _ws_response_header(response, "Upgrade");
+    const char *connection = _ws_response_header(response, "Connection");
+    const char *accept = _ws_response_header(response, "Sec-WebSocket-Accept");
+    if (!response || response->status_code != 101 ||
+        !_ws_header_has_token(upgrade, "websocket") ||
+        !_ws_header_has_token(connection, "Upgrade") ||
+        !accept || strcmp(accept, data->expected_accept) != 0)
+    {
+        return (bb_read_status_t){
+            .result = BB_READ_ERROR,
+            .err = BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid WebSocket Upgrade response")
+        };
+    }
+
     conn->buffer_length = 0;
 
     bb_http_parser_destroy(data->http_parser);
     data->http_parser = NULL;
 
     bb_websocket_create_read_task(data->ws);
-    
+
     data->connect_cb(data->ws, BB_SUCCESS(), data->connect_userdata);
 
     free(data);
@@ -231,13 +308,12 @@ static bb_read_status_t _bb_ws_handshake_read_step(void *userdata)
 
 static void _bb_ws_handshake_read_error(bb_error_t err, void *userdata)
 {
-    (void)err;
-
     _bb_ws_client_task_data_t *data = userdata;
     bb_websocket_t *ws = data->ws;
 
     if (data->http_parser)
         bb_http_parser_destroy(data->http_parser);
+    free(data->request);
 
     /* The teardown fires the close callback and connect_cb follows; either may
      * destroy the websocket, so keep it alive until both have run. */
@@ -249,11 +325,56 @@ static void _bb_ws_handshake_read_error(bb_error_t err, void *userdata)
     ws->async_conn = NULL;
     bb_async_connection_destroy(async_conn);
 
-    data->connect_cb(ws, BB_ERROR(BB_ERR_NETWORK, "Handshake failed"), data->connect_userdata);
+    data->connect_cb(ws, BB_FAILED(err) ? err : BB_ERROR(BB_ERR_NETWORK, "Handshake failed"), data->connect_userdata);
 
     free(data);
 
     _bb_ws_guard_leave(ws);
+}
+
+static void _bb_ws_handshake_write_done(bb_task_t *task, void *userdata);
+static void _bb_ws_handshake_write_failed(bb_task_t *task, void *userdata);
+
+static bb_read_status_t _bb_ws_tls_ready_step(void *userdata)
+{
+    _bb_ws_client_task_data_t *data = userdata;
+    bb_websocket_t *ws = data->ws;
+    bb_async_connection_t *async_conn = ws ? ws->async_conn : NULL;
+    if (!async_conn || !async_conn->connection || !data->request)
+    {
+        return (bb_read_status_t){
+            .result = BB_READ_ERROR,
+            .err = BB_ERROR(BB_ERR_INTERNAL, "WebSocket TLS handshake completed without a pending request")
+        };
+    }
+
+    char *request = data->request;
+    data->request = NULL;
+    if (bb_connection_buffer_add(async_conn->connection, request, data->request_length) != 0)
+    {
+        return (bb_read_status_t){
+            .result = BB_READ_ERROR,
+            .err = BB_ERROR(BB_ERR_ALLOC, "Failed to queue secure WebSocket handshake")
+        };
+    }
+
+    /* Switch this already-running read task from TLS completion to the
+     * HTTP Upgrade response parser before the request is sent. */
+    bb_error_t err = bb_async_connection_create_read_task(
+        async_conn, _bb_ws_handshake_read_step, _bb_ws_handshake_read_error, data);
+    if (BB_FAILED(err))
+    {
+        return (bb_read_status_t){ .result = BB_READ_ERROR, .err = err };
+    }
+
+    err = bb_async_connection_create_write_task(
+        async_conn, _bb_ws_handshake_write_done, _bb_ws_handshake_write_failed, data);
+    if (BB_FAILED(err))
+    {
+        return (bb_read_status_t){ .result = BB_READ_ERROR, .err = err };
+    }
+
+    return (bb_read_status_t){ .result = BB_READ_MORE };
 }
 
 static void _bb_ws_handshake_write_done(bb_task_t *task, void *userdata)
@@ -262,7 +383,10 @@ static void _bb_ws_handshake_write_done(bb_task_t *task, void *userdata)
 
     _bb_ws_client_task_data_t *data = userdata;
 
-    bb_async_connection_create_read_task(data->ws->async_conn, _bb_ws_handshake_read_step, _bb_ws_handshake_read_error, data);
+    bb_error_t err = bb_async_connection_create_read_task(
+        data->ws->async_conn, _bb_ws_handshake_read_step, _bb_ws_handshake_read_error, data);
+    if (BB_FAILED(err))
+        _bb_ws_handshake_read_error(err, data);
 }
 
 static void _bb_ws_handshake_write_failed(bb_task_t *task, void *userdata)
@@ -281,6 +405,7 @@ static void _bb_ws_handshake_write_failed(bb_task_t *task, void *userdata)
         bb_async_connection_destroy(async_conn);
     }
 
+    free(data->request);
     data->connect_cb(ws, BB_ERROR(BB_ERR_NETWORK, "Handshake write failed"), data->connect_userdata);
 
     free(data);
@@ -303,27 +428,76 @@ static void _bb_websocket_handle_disconnect(void *userdata)
     }
 }
 
+static void _bb_ws_cleanup_connect_attempt(bb_websocket_t *ws, bb_async_connection_t *async_conn)
+{
+    if (!async_conn)
+        return;
+    if (ws && ws->async_conn == async_conn)
+        ws->async_conn = NULL;
+    /* A synchronous setup failure is not an established-session disconnect. */
+    bb_async_connection_set_disconnect_callback(async_conn, NULL, NULL);
+    bb_async_connection_destroy(async_conn);
+}
+
+bb_error_t bb_websocket_set_tls_config(bb_websocket_t *ws, const bb_tls_client_config_t *config)
+{
+    if (!ws)
+        return BB_ERROR(BB_ERR_NULL, "Null WebSocket.");
+    if (ws->async_conn)
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "WebSocket must be disconnected to change TLS configuration.");
+
+    bb_tls_context_t *replacement = NULL;
+    if (config)
+    {
+        bb_error_t err = BB_SUCCESS();
+        replacement = bb_tls_context_create_client(config, &err);
+        if (!replacement)
+            return BB_FAILED(err) ? err : BB_ERROR(BB_ERR_TLS_CONFIG, "Failed to create WebSocket TLS context.");
+    }
+
+    if (ws->tls_ctx)
+        bb_tls_context_destroy(ws->tls_ctx);
+    ws->tls_ctx = replacement;
+    return BB_SUCCESS();
+}
+
 void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb connect_callback, void *userdata)
 {
+    if (!ws || !connect_callback)
+        return;
+
     char *host = NULL;
     char *path = NULL;
     int port = 80;
+    bool use_tls = false;
 
-    if (_parse_ws_url(url, &host, &port, &path) < 0)
+    if (_parse_ws_url(url, &host, &port, &path, &use_tls) < 0)
     {
         connect_callback(ws, BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid websocket URL"), userdata);
         return;
     }
 
-    char port_str[16];
+    if (use_tls && !ws->tls_ctx)
+    {
+        bb_error_t tls_err = BB_SUCCESS();
+        ws->tls_ctx = bb_tls_context_create_client(NULL, &tls_err);
+        if (!ws->tls_ctx)
+        {
+            connect_callback(ws, BB_FAILED(tls_err) ? tls_err : BB_ERROR(BB_ERR_TLS_UNSUPPORTED, "Outbound TLS is unavailable."), userdata);
+            free(host);
+            free(path);
+            return;
+        }
+    }
 
+    char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
 
     bb_async_connection_t *async_conn = bb_async_connection_connect(ws->runtime, host, port_str);
 
     if (!async_conn || !async_conn->connection)
     {
-        connect_callback(NULL, BB_ERROR(BB_ERR_NETWORK, "Connection failed"), userdata);
+        connect_callback(ws, BB_ERROR(BB_ERR_NETWORK, "Connection failed"), userdata);
 
         free(host);
         free(path);
@@ -334,15 +508,23 @@ void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb 
 
     bb_async_connection_set_disconnect_callback(async_conn, _bb_websocket_handle_disconnect, ws);
 
+    if (use_tls && bb_connection_upgrade_to_tls_client(async_conn->connection, ws->tls_ctx, host) != 0)
+    {
+        _bb_ws_cleanup_connect_attempt(ws, async_conn);
+        connect_callback(ws, BB_ERROR(BB_ERR_TLS_CONFIG, "Failed to initialize WebSocket TLS transport."), userdata);
+        free(host);
+        free(path);
+        return;
+    }
+
     _bb_ws_client_task_data_t *data = calloc(1, sizeof(*data));
     if (!data)
     {
-        connect_callback(NULL, BB_ERROR(BB_ERR_NETWORK, "Out of memory"), userdata);
         free(host);
         free(path);
-        bb_async_connection_destroy(async_conn);
-        ws->async_conn = NULL;
-        return;  /* tear down async_conn? */
+        _bb_ws_cleanup_connect_attempt(ws, async_conn);
+        connect_callback(ws, BB_ERROR(BB_ERR_ALLOC, "Out of memory"), userdata);
+        return;
     }
 
     data->ws = ws;
@@ -350,57 +532,129 @@ void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb 
     data->connect_userdata = userdata;
     data->http_parser = NULL;
     data->parsed_offset = 0;
+    data->request = NULL;
+    data->request_length = 0;
 
     uint8_t nonce[16];
 
     if (bb_random_bytes(nonce, sizeof(nonce)) != 0)
     {
-        connect_callback(NULL, BB_ERROR(BB_ERR_NETWORK, "Random generation failed"), userdata);
         free(host);
         free(path);
         free(data);
-        bb_async_connection_destroy(async_conn);
-        ws->async_conn = NULL;
+        _bb_ws_cleanup_connect_attempt(ws, async_conn);
+        connect_callback(ws, BB_ERROR(BB_ERR_UNKNOWN, "Random generation failed"), userdata);
         return;
     }
 
     char *key = bb_base64_encode(nonce, sizeof(nonce));
     if (!key)
     {
-        connect_callback(NULL, BB_ERROR(BB_ERR_NETWORK, "Base64 encode failed"), userdata);
         free(host);
         free(path);
         free(data);
-        bb_async_connection_destroy(async_conn);
-        ws->async_conn = NULL;
+        _bb_ws_cleanup_connect_attempt(ws, async_conn);
+        connect_callback(ws, BB_ERROR(BB_ERR_ALLOC, "Base64 encode failed"), userdata);
         return;
     }
 
-    char request[1024];
+    char *expected_accept = bb_websocket_accept_key(key);
+    if (!expected_accept || strlen(expected_accept) >= sizeof(data->expected_accept))
+    {
+        free(expected_accept);
+        free(key);
+        free(host);
+        free(path);
+        free(data);
+        _bb_ws_cleanup_connect_attempt(ws, async_conn);
+        connect_callback(ws, BB_ERROR(BB_ERR_ALLOC, "Failed to prepare WebSocket handshake."), userdata);
+        return;
+    }
+    memcpy(data->expected_accept, expected_accept, strlen(expected_accept) + 1);
+    free(expected_accept);
 
-    snprintf(
+    char host_header[512];
+    bool ipv6_literal = strchr(host, ':') != NULL;
+    bool default_port = port == (use_tls ? 443 : 80);
+    if (default_port)
+        snprintf(host_header, sizeof(host_header), ipv6_literal ? "[%s]" : "%s", host);
+    else
+        snprintf(host_header, sizeof(host_header), ipv6_literal ? "[%s]:%d" : "%s:%d", host, port);
+
+    char request[2048];
+    int request_len = snprintf(
         request,
         sizeof(request),
         "GET %s HTTP/1.1\r\n"
-        "Host: %s:%d\r\n"
+        "Host: %s\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         "Sec-WebSocket-Key: %s\r\n"
         "Sec-WebSocket-Version: 13\r\n"
         "\r\n",
         path,
-        host,
-        port,
+        host_header,
         key);
-    
     free(key);
 
-    bb_connection_buffer_add(async_conn->connection, bb_strdup(request), strlen(request));
+    if (request_len < 0 || (size_t)request_len >= sizeof(request))
+    {
+        free(host);
+        free(path);
+        free(data);
+        _bb_ws_cleanup_connect_attempt(ws, async_conn);
+        connect_callback(ws, BB_ERROR(BB_ERR_BAD_REQUEST, "WebSocket handshake request is too large."), userdata);
+        return;
+    }
+
+    char *request_copy = bb_strdup(request);
+    if (!request_copy)
+    {
+        free(host);
+        free(path);
+        free(data);
+        _bb_ws_cleanup_connect_attempt(ws, async_conn);
+        connect_callback(ws, BB_ERROR(BB_ERR_ALLOC, "Failed to allocate WebSocket handshake."), userdata);
+        return;
+    }
 
     free(host);
     free(path);
 
-    bb_async_connection_create_write_task(ws->async_conn, _bb_ws_handshake_write_done, _bb_ws_handshake_write_failed, data);
+    if (use_tls)
+    {
+        /* The TLS handshake is driven by the read task. Do not queue any
+         * HTTP bytes until its callback confirms that SSL_connect succeeded. */
+        data->request = request_copy;
+        data->request_length = (size_t)request_len;
+        bb_error_t err = bb_async_connection_create_read_task(
+            async_conn, _bb_ws_tls_ready_step, _bb_ws_handshake_read_error, data);
+        if (BB_FAILED(err))
+        {
+            free(data->request);
+            free(data);
+            _bb_ws_cleanup_connect_attempt(ws, async_conn);
+            connect_callback(ws, err, userdata);
+        }
+    }
+    else
+    {
+        if (bb_connection_buffer_add(async_conn->connection, request_copy, (size_t)request_len) != 0)
+        {
+            free(data);
+            _bb_ws_cleanup_connect_attempt(ws, async_conn);
+            connect_callback(ws, BB_ERROR(BB_ERR_ALLOC, "Failed to queue WebSocket handshake."), userdata);
+            return;
+        }
+        bb_error_t err = bb_async_connection_create_write_task(
+            ws->async_conn, _bb_ws_handshake_write_done, _bb_ws_handshake_write_failed, data);
+        if (BB_FAILED(err))
+        {
+            free(data);
+            _bb_ws_cleanup_connect_attempt(ws, async_conn);
+            connect_callback(ws, err, userdata);
+        }
+    }
 }
 
 bool _is_upgrade_request(bb_request_t *req)
@@ -617,6 +871,12 @@ void bb_websocket_destroy(bb_websocket_t *ws)
         /* From here on the session reads as "not connected" to any
          * dispatcher still on the stack. */
         ws->async_conn = NULL;
+    }
+
+    if (ws->tls_ctx)
+    {
+        bb_tls_context_destroy(ws->tls_ctx);
+        ws->tls_ctx = NULL;
     }
 
     if (ws->guard_depth == 0)

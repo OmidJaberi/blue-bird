@@ -173,7 +173,7 @@ bb_server_add_websocket(server, "/echo", echo_handler);
 
 A browser or client would connect to this endpoint with `wss://host:8443/echo`.
 
-> **Outbound HTTPS:** `bb_client_t` automatically selects TLS for an absolute `https://` URL. It completes certificate-chain and hostname/IP verification before sending the HTTP request. `http://` continues to use plain TCP. `bb_websocket_connect()` does not yet select TLS for `wss://`; outbound WSS remains a separate follow-up.
+> **Outbound clients:** `bb_client_t` automatically selects TLS for `https://` URLs, and `bb_websocket_connect()` does the same for `wss://` URLs. Both verify the certificate chain and hostname/IP before sending application-protocol bytes. `http://` and `ws://` continue to use plain TCP.
 
 ## HTTPS Client
 
@@ -204,6 +204,29 @@ bb_client_destroy(client);
 `bb_client_set_tls_config()` consumes the CA paths immediately while creating a reusable client TLS context; the caller does not need to keep the path strings alive. Passing `NULL` restores the default system trust paths. Peer verification cannot be disabled. The same configuration is used by synchronous and asynchronous `bb_client_t` requests. When built without `BB_WITH_TLS`, an HTTPS request fails with `BB_ERR_TLS_UNSUPPORTED` and never falls back to plaintext.
 
 The synchronous client completes the TLS handshake on its blocking connection before `bb_client_send()`. The asynchronous client drives the handshake through the runtime's read task, honoring OpenSSL's `WANT_READ`/`WANT_WRITE` direction changes, and only schedules the HTTP write task after handshake success.
+
+## WSS Client
+
+`bb_websocket_connect()` accepts both `ws://` and `wss://` URLs. For `wss://`, it creates or reuses a verified client TLS context, completes the nonblocking TCP connection and TLS handshake through the runtime, and only then queues the HTTP Upgrade request. A failed TLS handshake or certificate/identity check closes the connection; it never falls back to plaintext.
+
+```c
+#include <blue-bird/web/websocket/websocket.h>
+
+bb_websocket_t *ws = bb_websocket_create();
+bb_tls_client_config_t tls_config = {
+    .ca_file = "./private-ca.pem",
+    .ca_path = NULL
+};
+
+bb_error_t err = bb_websocket_set_tls_config(ws, &tls_config);
+if (BB_FAILED(err)) {
+    /* Invalid trust configuration or TLS unavailable. */
+}
+
+bb_websocket_connect(ws, "wss://example.com/events", on_connect, userdata);
+```
+
+`bb_websocket_set_tls_config()` consumes the CA paths immediately. Passing `NULL` restores system trust roots. Configure it before connecting; changing the TLS context while connected is rejected. The WSS Upgrade response is checked for status `101`, the `Upgrade` and `Connection` tokens, and the expected `Sec-WebSocket-Accept` value before the WebSocket session is reported as connected. When built without `BB_WITH_TLS`, a `wss://` connection reports `BB_ERR_TLS_UNSUPPORTED` and does not downgrade to `ws://`.
 
 ---
 
@@ -268,7 +291,7 @@ The internal connection layer exposes `bb_connection_upgrade_to_tls_client()` fo
 
 Create the async read task after the upgrade. It initially watches for write readiness, checks `SO_ERROR` to finish a pending TCP connect, and then calls the transport handshake. Subsequent `WANT_READ`/`WANT_WRITE` results switch the watched event without spinning. The read callback does not receive application data until the handshake succeeds. `bb_connection_write()` rejects application writes while the connection remains in the handshake state, preventing HTTP or WebSocket bytes from preceding the TLS handshake.
 
-`bb_client_t` now uses this capability for `https://` URLs. Its asynchronous path completes the handshake before scheduling the HTTP request write; its synchronous path performs the handshake on the blocking socket before returning from `bb_client_connect()`. `bb_websocket_connect()` is not yet integrated with outbound TLS.
+`bb_client_t` uses this capability for `https://` URLs, and `bb_websocket_connect()` uses it for `wss://` URLs. Both asynchronous paths complete the handshake before scheduling their application-protocol write. The HTTP client also supports a synchronous handshake on its blocking connection.
 
 ## Partial Writes & Backpressure
 
@@ -286,7 +309,7 @@ Connection teardown always releases the transport (`SSL *`), the socket, and con
 - TLS 1.0/1.1 are disabled; the minimum negotiated version is TLS 1.2, using OpenSSL's own secure cipher/version defaults above that floor.
 - OpenSSL error details are logged locally through Blue-Bird's logging system and are never sent to remote clients.
 - HTTPS never silently downgrades to HTTP. A TLS handshake or certificate verification failure closes the connection instead.
-- Outbound WSS is not yet implemented by `bb_websocket_connect()`; use of `wss://` must not be assumed to provide TLS until that API is integrated.
+- Outbound WSS uses the same TLS 1.2+ minimum, mandatory peer-chain verification, and hostname/IP identity checks as the HTTPS client.
 
 ---
 
@@ -298,7 +321,6 @@ The following are intentionally not part of this feature set:
 - Certificate authority management or automatic provisioning (ACME/Let's Encrypt)
 - Client certificate authentication (mTLS)
 - Custom cipher negotiation or other application-level TLS tuning beyond secure defaults
-- Outbound TLS integration into `bb_client_t` and `bb_websocket_connect()` (in progress)
 
 ---
 

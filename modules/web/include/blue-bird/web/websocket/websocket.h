@@ -8,6 +8,7 @@ extern "C" {
 
 #include "blue-bird/error/error.h"
 #include "blue-bird/runtime/runtime.h"
+#include "blue-bird/web/tls.h"
 
 #include "message.h"
 
@@ -29,6 +30,11 @@ static inline bb_websocket_t *bb_websocket_create(void)
 void bb_websocket_destroy(bb_websocket_t *ws);
 
 // Connection
+/* Configure trust roots for subsequent wss:// connections. Peer and host
+ * verification are always enabled. Passing NULL restores system trust roots.
+ * The configuration is consumed immediately and may be changed only while
+ * the websocket is not connected. */
+bb_error_t bb_websocket_set_tls_config(bb_websocket_t *ws, const bb_tls_client_config_t *config);
 void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb connect_callback, void *userdata);
 
 // Data
