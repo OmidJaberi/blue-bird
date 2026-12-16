@@ -93,7 +93,9 @@ bb_websocket_connect(
 
 Connection establishment is asynchronous.
 
-The supplied callback is invoked once the handshake either succeeds or fails.
+The supplied callback is invoked exactly once when the handshake succeeds or fails. If the peer closes the connection before completing the HTTP Upgrade handshake, the callback receives a connection-closed error; the close callback is reserved for sessions that were successfully established.
+
+The client also preserves WebSocket frame bytes that arrive in the same network read as the HTTP `101 Switching Protocols` response. Server-to-client frames carrying the masking bit are rejected as protocol errors, as required by RFC 6455.
 
 ---
 

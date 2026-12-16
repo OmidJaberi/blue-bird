@@ -294,6 +294,7 @@ typedef struct
     bb_websocket_t *ws;
 
     volatile int connect_called;
+    volatile int connect_call_count;
     bb_error_t connect_err;
     bb_websocket_t *connect_ws; /* what the connect callback received */
 
@@ -333,6 +334,7 @@ static void client_on_connect(bb_websocket_t *ws, bb_error_t err, void *userdata
     c->connect_err = err;
     c->connect_ws = ws;
     c->connect_called = 1;
+    c->connect_call_count++;
 
     if (!BB_FAILED(err) && c->on_connected)
         c->on_connected(ws, c->on_connected_arg);
@@ -755,12 +757,20 @@ static bool failure_case_reported(const char *name, fake_script_fn script)
     client_start(&c, url);
 
     bool called = client_run_until(&c, pred_connected, 4);
-    bool failed = called && BB_FAILED(c.connect_err);
+    /* Continue ticking briefly to catch duplicate completion callbacks. */
+    if (called)
+    {
+        time_t settle_deadline = time(NULL) + 1;
+        while (time(NULL) <= settle_deadline)
+            bb_runtime_tick(c.runtime);
+    }
+    bool failed = called && BB_FAILED(c.connect_err) && c.connect_call_count == 1;
 
     if (!called)
         fprintf(stderr, "\t  no connect callback after: %s (close callback fired %d time(s))\n", name, c.close_count);
     else if (!failed)
-        fprintf(stderr, "\t  connect reported success after: %s\n", name);
+        fprintf(stderr, "\t  connect callback count=%d, error=%d after: %s\n",
+                c.connect_call_count, BB_FAILED(c.connect_err), name);
 
     client_finish(&c);
     fs_stop(&fs);

@@ -31,6 +31,10 @@ typedef struct {
     size_t request_length;
 } _bb_ws_client_task_data_t;
 
+static bb_read_status_t _websocket_read_step(void *userdata);
+static void _websocket_read_error(bb_error_t err, void *userdata);
+static void _bb_ws_handshake_read_error(bb_error_t err, void *userdata);
+
 static int _parse_ws_url(const char *url, char **host, int *port, char **path, bool *use_tls)
 {
     if (!url || !host || !port || !path || !use_tls)
@@ -290,20 +294,45 @@ static bb_read_status_t _bb_ws_handshake_read_step(void *userdata)
         };
     }
 
-    conn->buffer_length = 0;
+    /* The parser may have consumed only the HTTP response headers. Any bytes
+     * after that boundary already belong to the WebSocket stream (and may be
+     * the first frame), so retain them for the frame parser. */
+    bb_connection_discard_read(conn, data->parsed_offset);
+    data->parsed_offset = 0;
 
     bb_http_parser_destroy(data->http_parser);
     data->http_parser = NULL;
 
-    bb_websocket_create_read_task(data->ws);
+    bb_websocket_t *ws = data->ws;
 
-    data->connect_cb(data->ws, BB_SUCCESS(), data->connect_userdata);
+    bb_error_t task_err = bb_websocket_create_read_task(ws);
+    if (BB_FAILED(task_err))
+    {
+        _bb_ws_handshake_read_error(task_err, data);
+        return (bb_read_status_t){ .result = BB_READ_DONE };
+    }
 
+    if (ws->pending_connect_data == data)
+        ws->pending_connect_data = NULL;
+    free(data->request);
+    data->request = NULL;
+    _bb_ws_guard_enter(ws);
+    data->connect_cb(ws, BB_SUCCESS(), data->connect_userdata);
     free(data);
 
-    return (bb_read_status_t){
-        .result = BB_READ_DONE,
-    };
+    /* The connect callback is allowed to destroy the websocket. If it did
+     * not, synchronously drain any frame bytes that arrived with HTTP 101;
+     * waiting for another fd edge would otherwise strand already-read data. */
+    if (!ws->destroy_pending && ws->async_conn && ws->async_conn->connection &&
+        ws->async_conn->connection->buffer_length > 0)
+    {
+        bb_read_status_t buffered = _websocket_read_step(ws);
+        if (buffered.result == BB_READ_ERROR && !ws->destroy_pending)
+            _websocket_read_error(buffered.err, ws);
+    }
+    _bb_ws_guard_leave(ws);
+
+    return (bb_read_status_t){ .result = BB_READ_DONE };
 }
 
 static void _bb_ws_handshake_read_error(bb_error_t err, void *userdata)
@@ -319,11 +348,17 @@ static void _bb_ws_handshake_read_error(bb_error_t err, void *userdata)
      * destroy the websocket, so keep it alive until both have run. */
     _bb_ws_guard_enter(ws);
 
-    /* Detach the connection before destroying it: left in place, ws->async_conn
-     * dangles and bb_websocket_destroy() later writes to freed memory. */
+    /* This is still a failed connection attempt, not an established-session
+     * close. Detach the pending operation and suppress the close callback. */
+    if (ws->pending_connect_data == data)
+        ws->pending_connect_data = NULL;
     bb_async_connection_t *async_conn = ws->async_conn;
     ws->async_conn = NULL;
-    bb_async_connection_destroy(async_conn);
+    if (async_conn)
+    {
+        bb_async_connection_set_disconnect_callback(async_conn, NULL, NULL);
+        bb_async_connection_destroy(async_conn);
+    }
 
     data->connect_cb(ws, BB_FAILED(err) ? err : BB_ERROR(BB_ERR_NETWORK, "Handshake failed"), data->connect_userdata);
 
@@ -398,10 +433,13 @@ static void _bb_ws_handshake_write_failed(bb_task_t *task, void *userdata)
 
     _bb_ws_guard_enter(ws);
 
-    if (ws->async_conn && ws->async_conn->connection)
+    if (ws->pending_connect_data == data)
+        ws->pending_connect_data = NULL;
+    if (ws->async_conn)
     {
         bb_async_connection_t *async_conn = ws->async_conn;
         ws->async_conn = NULL;
+        bb_async_connection_set_disconnect_callback(async_conn, NULL, NULL);
         bb_async_connection_destroy(async_conn);
     }
 
@@ -416,16 +454,39 @@ static void _bb_ws_handshake_write_failed(bb_task_t *task, void *userdata)
 static void _bb_websocket_handle_disconnect(void *userdata)
 {
     bb_websocket_t *ws = userdata;
-
     if (!ws)
+        return;
+
+    /* EOF can arrive before the HTTP Upgrade response. In that state the
+     * caller is still waiting for connect_cb, not close_cb. Consume the
+     * pending operation here because async_connection reports EOF through
+     * disconnect (rather than read_error). */
+    _bb_ws_client_task_data_t *data = ws->pending_connect_data;
+    if (data)
     {
+        ws->pending_connect_data = NULL;
+        if (data->http_parser)
+            bb_http_parser_destroy(data->http_parser);
+        free(data->request);
+
+        _bb_ws_guard_enter(ws);
+        bb_async_connection_t *async_conn = ws->async_conn;
+        ws->async_conn = NULL;
+        if (async_conn)
+        {
+            bb_async_connection_set_disconnect_callback(async_conn, NULL, NULL);
+            bb_async_connection_destroy(async_conn);
+        }
+        data->connect_cb(ws,
+                         BB_ERROR(BB_ERR_CONNECTION_CLOSED, "Server closed during WebSocket handshake."),
+                         data->connect_userdata);
+        free(data);
+        _bb_ws_guard_leave(ws);
         return;
     }
 
     if (ws->close_cb)
-    {
         ws->close_cb(ws, ws->close_userdata);
-    }
 }
 
 static void _bb_ws_cleanup_connect_attempt(bb_websocket_t *ws, bb_async_connection_t *async_conn)
@@ -621,6 +682,8 @@ void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb 
     free(host);
     free(path);
 
+    ws->pending_connect_data = data;
+
     if (use_tls)
     {
         /* The TLS handshake is driven by the read task. Do not queue any
@@ -631,6 +694,8 @@ void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb 
             async_conn, _bb_ws_tls_ready_step, _bb_ws_handshake_read_error, data);
         if (BB_FAILED(err))
         {
+            if (ws->pending_connect_data == data)
+                ws->pending_connect_data = NULL;
             free(data->request);
             free(data);
             _bb_ws_cleanup_connect_attempt(ws, async_conn);
@@ -641,6 +706,8 @@ void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb 
     {
         if (bb_connection_buffer_add(async_conn->connection, request_copy, (size_t)request_len) != 0)
         {
+            if (ws->pending_connect_data == data)
+                ws->pending_connect_data = NULL;
             free(data);
             _bb_ws_cleanup_connect_attempt(ws, async_conn);
             connect_callback(ws, BB_ERROR(BB_ERR_ALLOC, "Failed to queue WebSocket handshake."), userdata);
@@ -650,6 +717,8 @@ void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb 
             ws->async_conn, _bb_ws_handshake_write_done, _bb_ws_handshake_write_failed, data);
         if (BB_FAILED(err))
         {
+            if (ws->pending_connect_data == data)
+                ws->pending_connect_data = NULL;
             free(data);
             _bb_ws_cleanup_connect_attempt(ws, async_conn);
             connect_callback(ws, err, userdata);
@@ -873,6 +942,19 @@ void bb_websocket_destroy(bb_websocket_t *ws)
         ws->async_conn = NULL;
     }
 
+    /* A caller may destroy a client while its opening handshake is pending.
+     * The async task is cancelled with the connection, so release its private
+     * callback state here rather than leaving it orphaned. */
+    _bb_ws_client_task_data_t *pending = ws->pending_connect_data;
+    ws->pending_connect_data = NULL;
+    if (pending)
+    {
+        if (pending->http_parser)
+            bb_http_parser_destroy(pending->http_parser);
+        free(pending->request);
+        free(pending);
+    }
+
     if (ws->tls_ctx)
     {
         bb_tls_context_destroy(ws->tls_ctx);
@@ -1021,6 +1103,12 @@ bb_error_t bb_websocket_read_frames(bb_websocket_t *ws, bb_ws_frame_t *frame)
         current->opcode = buf[0] & 0x0F;
 
         current->masked = (buf[1] >> 7) & 1;
+
+        if (ws->mode == BB_WEBSOCKET_CLIENT && current->masked)
+        {
+            bb_ws_frame_destroy(frame);
+            return BB_ERROR(BB_ERR_BAD_REQUEST, "Server WebSocket frames must not be masked.");
+        }
 
         uint64_t payload_len = buf[1] & 0x7F;
         size_t offset = 2;

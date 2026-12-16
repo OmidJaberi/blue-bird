@@ -19,6 +19,9 @@ typedef enum {
 typedef struct bb_websocket {
     bb_runtime_t *runtime;
     bb_async_connection_t *async_conn;
+    /* Non-NULL only while an outbound client handshake is pending.
+     * Stored as void * because the task-data type is private to websocket.c. */
+    void *pending_connect_data;
     bb_tls_context_t *tls_ctx;
     bb_websocket_mode_t mode;
     bb_ws_handler_cb handler; // message_cb
