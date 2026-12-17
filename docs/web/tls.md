@@ -162,7 +162,7 @@ bb_error_t echo_handler(bb_websocket_t *ws, const bb_ws_message_t *msg)
 {
     if (bb_ws_message_get_type(msg) == BB_WS_MESSAGE_TEXT)
     {
-        return bb_websocket_send_text(ws, bb_ws_message_get_data(msg));
+        return bb_websocket_send_text_n(ws, bb_ws_message_get_data(msg), bb_ws_message_get_length(msg));
     }
     return BB_SUCCESS();
 }

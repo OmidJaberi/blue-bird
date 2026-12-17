@@ -93,11 +93,7 @@ static bb_error_t root_handler(bb_request_t *req, bb_response_t *res)
     return BB_SUCCESS();
 }
 
-/*
- * Echo handler. The public API only offers send_text(const char *), which is
- * NUL-terminated, so a text message containing an embedded NUL byte is echoed
- * truncated at that byte. Binary messages are echoed byte-for-byte.
- */
+/* Echo text and binary messages byte-for-byte, including embedded NUL bytes. */
 static bb_error_t echo_handler(bb_websocket_t *ws, const bb_ws_message_t *message)
 {
     size_t len = bb_ws_message_get_length(message);
@@ -107,20 +103,7 @@ static bb_error_t echo_handler(bb_websocket_t *ws, const bb_ws_message_t *messag
     {
         case BB_WS_MESSAGE_TEXT:
         {
-            char *copy = malloc(len + 1);
-            if (!copy)
-            {
-                return BB_ERROR(BB_ERR_ALLOC, "Failed to allocate echo buffer.");
-            }
-            if (len > 0)
-            {
-                memcpy(copy, data, len);
-            }
-            copy[len] = '\0';
-
-            bb_error_t err = bb_websocket_send_text(ws, copy);
-            free(copy);
-            return err;
+            return bb_websocket_send_text_n(ws, data, len);
         }
         case BB_WS_MESSAGE_BINARY:
             return bb_websocket_send_binary(ws, data, len);

@@ -30,7 +30,7 @@ static bb_error_t echo_handler(bb_websocket_t *ws, const bb_ws_message_t *msg)
 {
     if (bb_ws_message_get_type(msg) == BB_WS_MESSAGE_TEXT)
     {
-        return bb_websocket_send_text(ws, bb_ws_message_get_data(msg));
+        return bb_websocket_send_text_n(ws, bb_ws_message_get_data(msg), bb_ws_message_get_length(msg));
     }
     if (bb_ws_message_get_type(msg) == BB_WS_MESSAGE_BINARY)
     {
@@ -2083,7 +2083,7 @@ static void _sized_connect_cb(bb_websocket_t *ws, bb_error_t err, void *userdata
     BB_ASSERT(!BB_FAILED(err));
 
     bb_error_t send_err = (sized_type == BB_WS_MESSAGE_TEXT)
-        ? bb_websocket_send_text(ws, (const char *)sized_payload)
+        ? bb_websocket_send_text_n(ws, sized_payload, sized_length)
         : bb_websocket_send_binary(ws, sized_payload, sized_length);
 
     BB_ASSERT(!BB_FAILED(send_err));
@@ -2115,8 +2115,10 @@ static void websocket_sized_roundtrip(bb_ws_message_type_t type, size_t length)
 
     for (size_t i = 0; i < length; i++)
     {
-        /* Text stays printable ASCII (no NUL); binary covers every byte value. */
-        sized_payload[i] = (type == BB_WS_MESSAGE_TEXT) ? (uint8_t)('A' + (i % 26)) : (uint8_t)(i * 31 + 7);
+        /* Include an embedded NUL in text to exercise length-aware sending. */
+        sized_payload[i] = (type == BB_WS_MESSAGE_TEXT)
+            ? (uint8_t)(i == 0 ? 0x00 : 'A' + (i % 26))
+            : (uint8_t)(i * 31 + 7);
     }
     sized_payload[length] = '\0';
 

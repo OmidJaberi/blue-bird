@@ -151,5 +151,5 @@ had no sanitizer reports.
 
 ## Known limits
 
-- A text message containing an embedded NUL byte is echoed truncated at that
-  byte (the public API only has `bb_websocket_send_text(const char *)`).
+- Text messages, including embedded NUL bytes, are echoed byte-for-byte using
+  the length-aware `bb_websocket_send_text_n()` API.

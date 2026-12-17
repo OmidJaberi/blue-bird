@@ -39,6 +39,8 @@ void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb 
 
 // Data
 bb_error_t bb_websocket_send_text(bb_websocket_t *ws, const char *text);
+/* Length-aware text send; preserves embedded NUL bytes in valid UTF-8 payloads. */
+bb_error_t bb_websocket_send_text_n(bb_websocket_t *ws, const void *data, size_t length);
 bb_error_t bb_websocket_send_binary(bb_websocket_t *ws, const void *data, size_t length);
 
 // Control

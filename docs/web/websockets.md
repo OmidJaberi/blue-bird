@@ -50,7 +50,7 @@ bb_error_t echo_handler(bb_websocket_t *ws, const bb_ws_message_t *msg)
 {
     if (msg->type == BB_WS_MESSAGE_TEXT)
     {
-        return bb_websocket_send_text(ws, msg->data);
+        return bb_websocket_send_text_n(ws, msg->data, msg->length);
     }
 
     return BB_SUCCESS();
@@ -133,6 +133,13 @@ Text messages:
 
 ```c
 bb_websocket_send_text(ws, "Hello");
+```
+
+For payloads represented as a pointer plus an explicit byte length (including
+valid UTF-8 text containing embedded NUL bytes), use the length-aware variant:
+
+```c
+bb_websocket_send_text_n(ws, data, length);
 ```
 
 Binary messages:

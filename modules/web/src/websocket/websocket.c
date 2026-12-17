@@ -1457,26 +1457,34 @@ bb_error_t bb_websocket_queue_close(bb_websocket_t *ws, uint16_t code, const cha
     return _bb_websocket_queue_control(ws, BB_WS_CLOSE, payload, length);
 }
 
-bb_error_t bb_websocket_send_text(bb_websocket_t *ws, const char *text)
+bb_error_t bb_websocket_send_text_n(bb_websocket_t *ws, const void *data, size_t length)
 {
     if (!ws || !ws->async_conn || !ws->async_conn->connection)
-    {
         return BB_ERROR(BB_ERR_INTERNAL, "Websocket not connected");
-    }
+    if ((!data && length > 0) || length > BB_WS_MAX_MESSAGE_SIZE)
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid or oversized WebSocket text payload.");
 
-    bb_error_t err = bb_websocket_queue_text(ws, text);
+    bb_ws_frame_t frame = {0};
+    frame.fin = 1;
+    frame.opcode = BB_WS_TEXT;
+    frame.payload = (char *)data;
+    frame.payload_length = length;
 
+    bb_error_t err = bb_websocket_queue_frame(ws, &frame);
     if (BB_FAILED(err))
-    {
         return err;
-    }
 
     if (BB_FAILED(bb_connection_write(ws->async_conn->connection)))
-    {
         return BB_ERROR(BB_ERR_IO, "Write failed");
-    }
 
     return BB_SUCCESS();
+}
+
+bb_error_t bb_websocket_send_text(bb_websocket_t *ws, const char *text)
+{
+    if (!text)
+        return BB_ERROR(BB_ERR_NULL, "Null WebSocket text payload.");
+    return bb_websocket_send_text_n(ws, text, strlen(text));
 }
 
 bb_error_t bb_websocket_send_binary(bb_websocket_t *ws, const void *data, size_t length)
