@@ -751,10 +751,21 @@ bool _is_upgrade_request(bb_request_t *req)
         return false;
     }
 
-    if (strstr(connection, "Upgrade") == NULL && strstr(connection, "upgrade") == NULL)
+    bool has_upgrade_token = false;
+    const char *token = connection;
+    while (*token)
     {
-        return false;
+        while (*token == ' ' || *token == '\t' || *token == ',') ++token;
+        const char *begin = token;
+        while (*token && *token != ',') ++token;
+        const char *end = token;
+        while (end > begin && (end[-1] == ' ' || end[-1] == '\t')) --end;
+        if ((size_t)(end - begin) == 7 && bb_strncasecmp(begin, "Upgrade", 7) == 0)
+            has_upgrade_token = true;
+        if (*token == ',') ++token;
     }
+    if (!has_upgrade_token)
+        return false;
 
     if (strcmp(version, "13") != 0)
     {
@@ -955,6 +966,10 @@ void bb_websocket_destroy(bb_websocket_t *ws)
         free(pending);
     }
 
+    free(ws->fragment_data);
+    ws->fragment_data = NULL;
+    ws->fragment_length = ws->fragment_capacity = 0;
+
     if (ws->tls_ctx)
     {
         bb_tls_context_destroy(ws->tls_ctx);
@@ -1054,21 +1069,63 @@ void bb_websocket_set_heartbeat(bb_websocket_t *ws, uint32_t interval_ms, uint32
     }
 }
 
+static bool _ws_opcode_valid(uint8_t opcode)
+{
+    return opcode == BB_WS_CONTINUATION || opcode == BB_WS_TEXT || opcode == BB_WS_BINARY ||
+           opcode == BB_WS_CLOSE || opcode == BB_WS_PING || opcode == BB_WS_PONG;
+}
+
+static bool _ws_close_code_valid(uint16_t code)
+{
+    if (code < 1000 || code >= 5000)
+        return false;
+    if (code == 1004 || code == 1005 || code == 1006 || code == 1015)
+        return false;
+    return code <= 1014 || code >= 3000;
+}
+
+/* Strict UTF-8 validation (reject overlong encodings, surrogates and values
+ * above U+10FFFF). WebSocket text messages and close reasons must be UTF-8. */
+static bool _ws_utf8_valid(const uint8_t *s, size_t n)
+{
+    size_t i = 0;
+    while (i < n)
+    {
+        uint8_t c = s[i++];
+        if (c <= 0x7f) continue;
+        if (c >= 0xc2 && c <= 0xdf)
+        {
+            if (i >= n || (s[i++] & 0xc0) != 0x80) return false;
+        }
+        else if (c >= 0xe0 && c <= 0xef)
+        {
+            if (i + 1 >= n) return false;
+            uint8_t c1 = s[i++], c2 = s[i++];
+            if ((c1 & 0xc0) != 0x80 || (c2 & 0xc0) != 0x80) return false;
+            if ((c == 0xe0 && c1 < 0xa0) || (c == 0xed && c1 >= 0xa0)) return false;
+        }
+        else if (c >= 0xf0 && c <= 0xf4)
+        {
+            if (i + 2 >= n) return false;
+            uint8_t c1 = s[i++], c2 = s[i++], c3 = s[i++];
+            if ((c1 & 0xc0) != 0x80 || (c2 & 0xc0) != 0x80 || (c3 & 0xc0) != 0x80) return false;
+            if ((c == 0xf0 && c1 < 0x90) || (c == 0xf4 && c1 >= 0x90)) return false;
+        }
+        else return false;
+    }
+    return true;
+}
+
 bb_error_t bb_websocket_read_frames(bb_websocket_t *ws, bb_ws_frame_t *frame)
 {
     if (!ws || !frame)
-    {
         return BB_ERROR(BB_ERR_INTERNAL, "Invalid arguments");
-    }
 
-    bb_connection_t *conn = ws->async_conn->connection;
+    bb_connection_t *conn = ws->async_conn ? ws->async_conn->connection : NULL;
     if (!conn)
-    {
         return BB_ERROR(BB_ERR_NETWORK, "Connection doesn't exist.");
-    }
 
     memset(frame, 0, sizeof(*frame));
-
     bb_ws_frame_t *current = frame;
     size_t consumed_total = 0;
     bool first = true;
@@ -1076,165 +1133,117 @@ bb_error_t bb_websocket_read_frames(bb_websocket_t *ws, bb_ws_frame_t *frame)
     while (1)
     {
         size_t available = conn->buffer_length - consumed_total;
+        if (available < 2) break;
 
-        if (available < 2)
+        uint8_t *buf = (uint8_t *)conn->buffer + consumed_total;
+        uint8_t fin = (buf[0] >> 7) & 1;
+        uint8_t rsv = (buf[0] >> 4) & 7;
+        uint8_t opcode = buf[0] & 0x0f;
+        uint8_t masked = (buf[1] >> 7) & 1;
+        uint8_t marker = buf[1] & 0x7f;
+        uint64_t payload_len = marker;
+        size_t offset = 2;
+
+        if (rsv != 0 || !_ws_opcode_valid(opcode))
+            goto protocol_error;
+        if ((ws->mode == BB_WEBSOCKET_CLIENT && masked) ||
+            (ws->mode == BB_WEBSOCKET_SERVER && !masked))
+            goto protocol_error;
+        if (opcode >= 0x8 && (!fin || marker > 125))
+            goto protocol_error;
+
+        if (marker == 126)
         {
-            break;
+            if (available < 4) break;
+            payload_len = ((uint16_t)buf[2] << 8) | buf[3];
+            if (payload_len < 126) goto protocol_error; /* non-minimal length */
+            offset += 2;
         }
+        else if (marker == 127)
+        {
+            if (available < 10) break;
+            if (buf[2] & 0x80) goto protocol_error; /* RFC 6455: MSB must be zero */
+            payload_len = 0;
+            for (size_t i = 2; i < 10; ++i)
+                payload_len = (payload_len << 8) | buf[i];
+            if (payload_len <= 0xffff) goto protocol_error;
+            offset += 8;
+        }
+
+        if (payload_len > (uint64_t)BB_WS_MAX_MESSAGE_SIZE ||
+            payload_len > (uint64_t)(SIZE_MAX - offset - 1))
+            goto protocol_error;
+        if (masked)
+        {
+            if (available < offset + 4) break;
+            offset += 4;
+        }
+        if (available < offset || payload_len > (uint64_t)(available - offset))
+            break;
 
         if (!first)
         {
             current->next = calloc(1, sizeof(*current));
-
             if (!current->next)
             {
                 bb_ws_frame_destroy(frame);
                 return BB_ERROR(BB_ERR_ALLOC, "Allocation failed");
             }
-
             current = current->next;
         }
-
         first = false;
-
-        uint8_t *buf = (uint8_t *)conn->buffer + consumed_total;
-
-        current->fin = (buf[0] >> 7) & 1;
-        current->opcode = buf[0] & 0x0F;
-
-        current->masked = (buf[1] >> 7) & 1;
-
-        if (ws->mode == BB_WEBSOCKET_CLIENT && current->masked)
-        {
-            bb_ws_frame_destroy(frame);
-            return BB_ERROR(BB_ERR_BAD_REQUEST, "Server WebSocket frames must not be masked.");
-        }
-
-        uint64_t payload_len = buf[1] & 0x7F;
-        size_t offset = 2;
-
-        if (payload_len == 126)
-        {
-            if (available < 4)
-            {
-                if (current != frame)
-                {
-                    bb_ws_frame_t *prev = frame;
-                    while (prev->next != current)
-                        prev = prev->next;
-                    prev->next = NULL;
-                    free(current);
-                }
-                break;
-            }
-
-            payload_len =
-                ((uint16_t)buf[2] << 8) |
-                ((uint16_t)buf[3]);
-
-            offset += 2;
-        }
-        else if (payload_len == 127)
-        {
-            if (available < 10)
-            {
-                if (current != frame)
-                {
-                    bb_ws_frame_t *prev = frame;
-                    while (prev->next != current)
-                        prev = prev->next;
-                    prev->next = NULL;
-                    free(current);
-                }
-                break;
-            }
-
-            payload_len =
-                ((uint64_t)buf[2] << 56) |
-                ((uint64_t)buf[3] << 48) |
-                ((uint64_t)buf[4] << 40) |
-                ((uint64_t)buf[5] << 32) |
-                ((uint64_t)buf[6] << 24) |
-                ((uint64_t)buf[7] << 16) |
-                ((uint64_t)buf[8] << 8)  |
-                ((uint64_t)buf[9]);
-
-            offset += 8;
-        }
-
+        current->fin = fin;
+        current->opcode = opcode;
+        current->masked = masked;
         current->payload_length = payload_len;
+        if (masked)
+            memcpy(current->masking_key, buf + offset - 4, 4);
 
-        if (current->masked)
-        {
-            if (available < offset + 4)
-            {
-                if (current != frame)
-                {
-                    bb_ws_frame_t *prev = frame;
-                    while (prev->next != current)
-                        prev = prev->next;
-                    prev->next = NULL;
-                    free(current);
-                }
-                break;
-            }
-
-            memcpy(current->masking_key, buf + offset, 4);
-            offset += 4;
-        }
-
-        if (available < offset + payload_len)
-        {
-            if (current != frame)
-            {
-                bb_ws_frame_t *prev = frame;
-                while (prev->next != current)
-                    prev = prev->next;
-                prev->next = NULL;
-                free(current);
-            }
-            break;
-        }
-
-        current->payload = malloc(payload_len + 1);
-
+        current->payload = malloc((size_t)payload_len + 1);
         if (!current->payload)
         {
             bb_ws_frame_destroy(frame);
-
             return BB_ERROR(BB_ERR_ALLOC, "Allocation failed");
         }
-
-        memcpy(current->payload, buf + offset, payload_len);
-
-        if (current->masked)
-        {
+        memcpy(current->payload, buf + offset, (size_t)payload_len);
+        if (masked)
             for (uint64_t i = 0; i < payload_len; ++i)
-            {
                 current->payload[i] ^= current->masking_key[i & 3];
+        current->payload[payload_len] = '\0';
+
+        if (opcode == BB_WS_CLOSE)
+        {
+            if (payload_len == 1) goto protocol_error;
+            if (payload_len >= 2)
+            {
+                uint16_t net_code;
+                memcpy(&net_code, current->payload, sizeof(net_code));
+                uint16_t code = ntohs(net_code);
+                if (!_ws_close_code_valid(code))
+                    goto protocol_error;
+                if (!_ws_utf8_valid((const uint8_t *)current->payload + 2, (size_t)payload_len - 2))
+                {
+                    bb_ws_frame_destroy(frame);
+                    return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid UTF-8 in WebSocket close reason.");
+                }
             }
         }
 
-        current->payload[payload_len] = '\0';
-
-        consumed_total += offset + payload_len;
+        consumed_total += offset + (size_t)payload_len;
     }
 
     if (consumed_total == 0)
-    {
         return BB_ERROR(BB_ERR_INTERNAL, "Incomplete frame");
-    }
 
     size_t remaining = conn->buffer_length - consumed_total;
-
     if (remaining > 0)
-    {
         memmove(conn->buffer, conn->buffer + consumed_total, remaining);
-    }
-
     conn->buffer_length = remaining;
-
     return BB_SUCCESS();
+
+protocol_error:
+    bb_ws_frame_destroy(frame);
+    return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid WebSocket frame.");
 }
 
 bb_error_t bb_websocket_queue_frame(bb_websocket_t *ws, const bb_ws_frame_t *frame)
@@ -1244,10 +1253,31 @@ bb_error_t bb_websocket_queue_frame(bb_websocket_t *ws, const bb_ws_frame_t *fra
         return BB_ERROR(BB_ERR_INTERNAL, "Invalid arguments");
     }
 
-    bb_connection_t *conn = ws->async_conn->connection;
-    if (!conn)
-    {
+    if (!ws->async_conn || !ws->async_conn->connection)
         return BB_ERROR(BB_ERR_NETWORK, "Connection doesn't exist.");
+    bb_connection_t *conn = ws->async_conn->connection;
+
+    if (!_ws_opcode_valid(frame->opcode) || frame->fin != 1 ||
+        (frame->payload_length && !frame->payload))
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid WebSocket frame.");
+    if (frame->opcode >= 0x8 && (frame->fin != 1 || frame->payload_length > 125))
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid WebSocket control frame.");
+    if (frame->opcode == BB_WS_CONTINUATION)
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "Fragmented frames are not exposed by the send API.");
+    if (frame->opcode == BB_WS_TEXT && !_ws_utf8_valid((const uint8_t *)frame->payload, frame->payload_length))
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "WebSocket text payload is not valid UTF-8.");
+    if (frame->opcode == BB_WS_CLOSE)
+    {
+        if (frame->payload_length == 1)
+            return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid WebSocket close payload.");
+        if (frame->payload_length >= 2)
+        {
+            uint16_t network_code;
+            memcpy(&network_code, frame->payload, sizeof(network_code));
+            if (!_ws_close_code_valid(ntohs(network_code)) ||
+                !_ws_utf8_valid((const uint8_t *)frame->payload + 2, frame->payload_length - 2))
+                return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid WebSocket close code or reason.");
+        }
     }
 
     const int masked = (ws->mode == BB_WEBSOCKET_CLIENT);
@@ -1263,9 +1293,12 @@ bb_error_t bb_websocket_queue_frame(bb_websocket_t *ws, const bb_ws_frame_t *fra
     {
         ext_len = 2;
     }
-    size_t size = 2 + ext_len + (masked ? 4 : 0) + frame->payload_length;
+    size_t header_size = 2 + ext_len + (masked ? 4 : 0);
+    if (frame->payload_length > SIZE_MAX - header_size)
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "WebSocket frame is too large.");
+    size_t size = header_size + frame->payload_length;
 
-    uint8_t *buffer = malloc(size);
+    uint8_t *buffer = malloc(size ? size : 1);
 
     if (!buffer)
     {
@@ -1344,6 +1377,8 @@ bb_error_t bb_websocket_queue_frame(bb_websocket_t *ws, const bb_ws_frame_t *fra
 
 bb_error_t bb_websocket_queue_text(bb_websocket_t *ws, const char *text)
 {
+    if (!text)
+        return BB_ERROR(BB_ERR_NULL, "Null WebSocket text payload.");
     bb_ws_frame_t frame = {0};
 
     frame.fin = 1;
@@ -1398,6 +1433,8 @@ bb_error_t bb_websocket_queue_pong(bb_websocket_t *ws, const void *payload, size
 
 bb_error_t bb_websocket_queue_close(bb_websocket_t *ws, uint16_t code, const char *reason)
 {
+    if (!_ws_close_code_valid(code))
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid WebSocket close code.");
     uint8_t payload[125];
     size_t length = 2;
 
@@ -1410,10 +1447,9 @@ bb_error_t bb_websocket_queue_close(bb_websocket_t *ws, uint16_t code, const cha
         size_t reason_length = strlen(reason);
 
         if (reason_length > 123)
-        {
-            reason_length = 123;
-        }
-
+            return BB_ERROR(BB_ERR_BAD_REQUEST, "WebSocket close reason exceeds 123 bytes.");
+        if (!_ws_utf8_valid((const uint8_t *)reason, reason_length))
+            return BB_ERROR(BB_ERR_BAD_REQUEST, "WebSocket close reason is not valid UTF-8.");
         memcpy(payload + 2, reason, reason_length);
 
         length += reason_length;
@@ -1553,9 +1589,99 @@ static void _websocket_write_error(bb_task_t *task, void *userdata)
 
 static void _websocket_read_error(bb_error_t err, void *userdata)
 {
-    (void)err;
     bb_websocket_t *ws = userdata;
+    if (!ws || ws->destroy_pending || !ws->async_conn)
+        return;
+
+    /* RFC 6455 requires a protocol Close response before the connection is
+     * dropped. Invalid UTF-8 uses 1007; other framing/sequence violations use
+     * 1002. Transport and allocation failures still close without a protocol
+     * status because they are not peer protocol violations. */
+    if (err.code == BB_ERR_BAD_REQUEST)
+    {
+        uint16_t code = (err.msg && strstr(err.msg, "UTF-8") != NULL) ? 1007 : 1002;
+        (void)bb_websocket_send_close(ws, code, NULL);
+        return;
+    }
     bb_async_connection_close(ws->async_conn);
+}
+
+static bb_error_t _ws_fragment_append(bb_websocket_t *ws, const void *data, size_t length)
+{
+    if (ws->fragment_length > BB_WS_MAX_MESSAGE_SIZE ||
+        length > SIZE_MAX - ws->fragment_length ||
+        length > BB_WS_MAX_MESSAGE_SIZE - ws->fragment_length)
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "WebSocket message is too large.");
+    size_t needed = ws->fragment_length + length;
+    if (needed > ws->fragment_capacity)
+    {
+        size_t capacity = ws->fragment_capacity ? ws->fragment_capacity : 256;
+        while (capacity < needed)
+        {
+            if (capacity > SIZE_MAX / 2) { capacity = needed; break; }
+            capacity *= 2;
+        }
+        uint8_t *next = realloc(ws->fragment_data, capacity ? capacity : 1);
+        if (!next)
+            return BB_ERROR(BB_ERR_ALLOC, "Failed to assemble fragmented WebSocket message.");
+        ws->fragment_data = next;
+        ws->fragment_capacity = capacity;
+    }
+    if (length)
+        memcpy(ws->fragment_data + ws->fragment_length, data, length);
+    ws->fragment_length = needed;
+    return BB_SUCCESS();
+}
+
+static bb_error_t _ws_dispatch_data_message(bb_websocket_t *ws, uint8_t opcode,
+                                             const void *payload, size_t length)
+{
+    if (opcode == BB_WS_TEXT && !_ws_utf8_valid(payload, length))
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "WebSocket text message is not valid UTF-8.");
+    bb_ws_message_t *msg = bb_ws_message_create(
+        opcode == BB_WS_TEXT ? BB_WS_MESSAGE_TEXT : BB_WS_MESSAGE_BINARY, payload, length);
+    if (!msg)
+        return BB_ERROR(BB_ERR_ALLOC, "Failed to allocate WebSocket message.");
+    if (ws->handler)
+        ws->handler(ws, msg);
+    bb_ws_message_destroy(msg);
+    return BB_SUCCESS();
+}
+
+bb_error_t bb_websocket_process_data_frame(bb_websocket_t *ws, const bb_ws_frame_t *frame)
+{
+    if (!ws || !frame || (frame->payload_length && !frame->payload) ||
+        frame->payload_length > SIZE_MAX || frame->payload_length > BB_WS_MAX_MESSAGE_SIZE)
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid or oversized WebSocket data frame.");
+    if (frame->opcode == BB_WS_CONTINUATION)
+    {
+        if (ws->fragment_opcode == 0)
+            return BB_ERROR(BB_ERR_BAD_REQUEST, "Unexpected WebSocket continuation frame.");
+        bb_error_t err = _ws_fragment_append(ws, frame->payload, (size_t)frame->payload_length);
+        if (BB_FAILED(err)) return err;
+        if (frame->fin)
+        {
+            err = _ws_dispatch_data_message(ws, ws->fragment_opcode,
+                                            ws->fragment_data, ws->fragment_length);
+            ws->fragment_opcode = 0;
+            ws->fragment_length = 0;
+            return err;
+        }
+        return BB_SUCCESS();
+    }
+
+    if (frame->opcode != BB_WS_TEXT && frame->opcode != BB_WS_BINARY)
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid WebSocket data-frame opcode.");
+    if (ws->fragment_opcode != 0)
+        return BB_ERROR(BB_ERR_BAD_REQUEST, "New data frame received during fragmented WebSocket message.");
+
+    if (frame->fin)
+        return _ws_dispatch_data_message(ws, frame->opcode, frame->payload,
+                                         (size_t)frame->payload_length);
+
+    ws->fragment_opcode = frame->opcode;
+    ws->fragment_length = 0;
+    return _ws_fragment_append(ws, frame->payload, (size_t)frame->payload_length);
 }
 
 static bb_read_status_t _websocket_read_step_impl(bb_websocket_t *ws)
@@ -1587,36 +1713,43 @@ static bb_read_status_t _websocket_read_step_impl(bb_websocket_t *ws)
 
         switch (current->opcode)
         {
+            case BB_WS_CONTINUATION:
             case BB_WS_TEXT:
             case BB_WS_BINARY:
             {
-                bb_ws_message_t *msg = bb_ws_frame_to_message(current);
-                if (!msg)
+                bb_error_t message_err = bb_websocket_process_data_frame(ws, current);
+                if (BB_FAILED(message_err))
                 {
                     bb_ws_frame_destroy(&frame);
-                    return (bb_read_status_t){ BB_READ_ERROR, err }; // Next frames ignored?
+                    return (bb_read_status_t){ BB_READ_ERROR, message_err };
                 }
-
-                if (ws->handler)
-                {
-                    ws->handler(ws, msg);
-                }
-                bb_ws_message_destroy(msg);
-
                 break;
             }
             case BB_WS_PING:
-                bb_websocket_send_pong(ws, current->payload, current->payload_length);
+                if (BB_FAILED(bb_websocket_send_pong(ws, current->payload, (size_t)current->payload_length)))
+                {
+                    bb_ws_frame_destroy(&frame);
+                    return (bb_read_status_t){ BB_READ_ERROR, BB_ERROR(BB_ERR_IO, "Failed to respond to WebSocket ping.") };
+                }
                 break;
             case BB_WS_PONG:
                 if (ws->pong_cb)
-                {
-                    ws->pong_cb(ws, current->payload, current->payload_length, ws->pong_userdata);
-                }
+                    ws->pong_cb(ws, current->payload, (size_t)current->payload_length, ws->pong_userdata);
                 break;
             case BB_WS_CLOSE:
             {
-                bb_websocket_send_close(ws, 1000, NULL);
+                /* Echo the peer's exact Close payload. In particular, an empty
+                 * Close payload must not be rewritten as status 1000. */
+                bb_ws_frame_t reply = {0};
+                reply.fin = 1;
+                reply.opcode = BB_WS_CLOSE;
+                reply.payload = current->payload;
+                reply.payload_length = current->payload_length;
+                bb_error_t close_err = bb_websocket_queue_frame(ws, &reply);
+                if (!BB_FAILED(close_err) && ws->async_conn && ws->async_conn->connection)
+                    (void)bb_connection_write(ws->async_conn->connection);
+                if (ws->async_conn)
+                    bb_async_connection_close(ws->async_conn);
                 bb_ws_frame_destroy(&frame);
                 return (bb_read_status_t){ BB_READ_DONE, BB_SUCCESS() };
             }

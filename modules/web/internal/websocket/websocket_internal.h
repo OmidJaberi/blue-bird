@@ -11,6 +11,8 @@
 
 #include <stdbool.h>
 
+#define BB_WS_MAX_MESSAGE_SIZE (64u * 1024u * 1024u)
+
 typedef enum {
     BB_WEBSOCKET_SERVER,
     BB_WEBSOCKET_CLIENT
@@ -37,6 +39,13 @@ typedef struct bb_websocket {
     uint32_t missed_pongs;
     bool waiting_for_pong;
 
+    /* RFC 6455 fragmented-message assembly state. Control frames may be
+     * interleaved while this buffer is active. */
+    uint8_t fragment_opcode;
+    uint8_t *fragment_data;
+    size_t fragment_length;
+    size_t fragment_capacity;
+
     /* The message/pong/close callbacks may destroy the session that is
      * invoking them (bb_websocket_close() from a handler ends up in the
      * server's close callback, which destroys the websocket). guard_depth
@@ -57,6 +66,8 @@ bb_websocket_t *bb_websocket_create_with_type(bb_async_connection_t *async_conn,
 
 // Frame operations
 bb_error_t bb_websocket_read_frames(bb_websocket_t *ws, bb_ws_frame_t *frame);
+/* Internal message-fragment state machine, exposed for protocol unit tests. */
+bb_error_t bb_websocket_process_data_frame(bb_websocket_t *ws, const bb_ws_frame_t *frame);
 
 bb_error_t bb_websocket_queue_frame(bb_websocket_t *ws, const bb_ws_frame_t *frame);
 

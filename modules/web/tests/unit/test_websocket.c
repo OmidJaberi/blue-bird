@@ -171,7 +171,7 @@ void test_parse_unmasked_text_frame(void)
     async_conn->connection->buffer_length = 7;
     async_conn->connection->buffer_capacity = 7;
 
-    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_SERVER);
+    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_CLIENT);
 
     bb_ws_frame_t frame = {0};
 
@@ -240,6 +240,171 @@ void test_parse_masked_text_frame(void)
     bb_websocket_destroy(ws);
 }
 
+static int g_fragment_messages = 0;
+static char g_fragment_payload[32];
+static size_t g_fragment_length = 0;
+
+static bb_error_t fragment_message_handler(bb_websocket_t *ws, const bb_ws_message_t *message)
+{
+    (void)ws;
+    BB_ASSERT(bb_ws_message_get_type(message) == BB_WS_MESSAGE_TEXT);
+    g_fragment_length = bb_ws_message_get_length(message);
+    BB_ASSERT(g_fragment_length < sizeof(g_fragment_payload));
+    memcpy(g_fragment_payload, bb_ws_message_get_data(message), g_fragment_length);
+    g_fragment_messages++;
+    return BB_SUCCESS();
+}
+
+void test_fragmented_message_reassembly(void)
+{
+    printf("\tTesting fragmented WebSocket message reassembly...\n");
+    bb_async_connection_t *async_conn = create_test_connection();
+    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_SERVER);
+    BB_ASSERT(ws != NULL);
+    ws->handler = fragment_message_handler;
+    g_fragment_messages = 0;
+    g_fragment_length = 0;
+
+    bb_ws_frame_t first = {0};
+    first.fin = 0;
+    first.opcode = BB_WS_TEXT;
+    first.payload = "hel";
+    first.payload_length = 3;
+    BB_ASSERT(bb_websocket_process_data_frame(ws, &first).code == BB_OK);
+    BB_ASSERT(g_fragment_messages == 0);
+
+    /* A control frame can be interleaved; it does not touch fragment state. */
+    bb_ws_frame_t last = {0};
+    last.fin = 1;
+    last.opcode = BB_WS_CONTINUATION;
+    last.payload = "lo";
+    last.payload_length = 2;
+    BB_ASSERT(bb_websocket_process_data_frame(ws, &last).code == BB_OK);
+    BB_ASSERT(g_fragment_messages == 1);
+    BB_ASSERT(g_fragment_length == 5);
+    BB_ASSERT(memcmp(g_fragment_payload, "hello", 5) == 0);
+    BB_ASSERT(ws->fragment_opcode == 0);
+    BB_ASSERT(ws->fragment_length == 0);
+    bb_websocket_destroy(ws);
+}
+
+void test_fragmentation_sequence_validation(void)
+{
+    printf("\tTesting WebSocket fragmentation sequence validation...\n");
+    bb_async_connection_t *async_conn = create_test_connection();
+    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_SERVER);
+    bb_ws_frame_t continuation = {0};
+    continuation.fin = 1;
+    continuation.opcode = BB_WS_CONTINUATION;
+    continuation.payload = "x";
+    continuation.payload_length = 1;
+    BB_ASSERT(bb_websocket_process_data_frame(ws, &continuation).code == BB_ERR_BAD_REQUEST);
+
+    bb_ws_frame_t first = {0};
+    first.fin = 0;
+    first.opcode = BB_WS_TEXT;
+    first.payload = "a";
+    first.payload_length = 1;
+    BB_ASSERT(bb_websocket_process_data_frame(ws, &first).code == BB_OK);
+    bb_ws_frame_t overlapping = {0};
+    overlapping.fin = 1;
+    overlapping.opcode = BB_WS_BINARY;
+    overlapping.payload = "b";
+    overlapping.payload_length = 1;
+    BB_ASSERT(bb_websocket_process_data_frame(ws, &overlapping).code == BB_ERR_BAD_REQUEST);
+    bb_websocket_destroy(ws);
+}
+
+void test_fragmented_text_utf8_validation(void)
+{
+    printf("\tTesting UTF-8 validation across WebSocket fragments...\n");
+    bb_async_connection_t *async_conn = create_test_connection();
+    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_SERVER);
+    ws->handler = fragment_message_handler;
+    g_fragment_messages = 0;
+    const char first_byte[] = {(char)0xE2};
+    const char remaining[] = {(char)0x82, (char)0xAC};
+    bb_ws_frame_t first = {0};
+    first.fin = 0; first.opcode = BB_WS_TEXT;
+    first.payload = (char *)first_byte; first.payload_length = sizeof(first_byte);
+    BB_ASSERT(bb_websocket_process_data_frame(ws, &first).code == BB_OK);
+    bb_ws_frame_t last = {0};
+    last.fin = 1; last.opcode = BB_WS_CONTINUATION;
+    last.payload = (char *)remaining; last.payload_length = sizeof(remaining);
+    BB_ASSERT(bb_websocket_process_data_frame(ws, &last).code == BB_OK);
+    BB_ASSERT(g_fragment_messages == 1);
+    BB_ASSERT(g_fragment_length == 3);
+    bb_websocket_destroy(ws);
+
+    async_conn = create_test_connection();
+    ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_SERVER);
+    const char invalid_utf8[] = {(char)0xC0};
+    first.payload = (char *)invalid_utf8; first.payload_length = 1; first.fin = 1;
+    BB_ASSERT(bb_websocket_process_data_frame(ws, &first).code == BB_ERR_BAD_REQUEST);
+    bb_websocket_destroy(ws);
+}
+
+static void assert_frame_rejected(const unsigned char *bytes, size_t length, bb_websocket_mode_t mode)
+{
+    bb_async_connection_t *async_conn = create_test_connection();
+    async_conn->connection->buffer = malloc(length);
+    BB_ASSERT(async_conn->connection->buffer != NULL);
+    memcpy(async_conn->connection->buffer, bytes, length);
+    async_conn->connection->buffer_length = length;
+    async_conn->connection->buffer_capacity = length;
+    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, mode);
+    bb_ws_frame_t frame = {0};
+    bb_error_t err = bb_websocket_read_frames(ws, &frame);
+    BB_ASSERT(err.code == BB_ERR_BAD_REQUEST);
+    bb_ws_frame_destroy(&frame);
+    bb_websocket_destroy(ws);
+}
+
+void test_reject_invalid_rfc6455_frames(void)
+{
+    printf("\tTesting RFC 6455 frame validation...\n");
+    const unsigned char rsv_set[] = {0xC1, 0x80, 1, 2, 3, 4};
+    const unsigned char reserved_opcode[] = {0x83, 0x80, 1, 2, 3, 4};
+    const unsigned char fragmented_ping[] = {0x09, 0x80, 1, 2, 3, 4};
+    const unsigned char oversized_ping[] = {0x89, 0xFE, 0x00, 0x7E, 1, 2, 3, 4};
+    const unsigned char nonminimal_length[] = {0x81, 0xFE, 0x00, 0x01, 1, 2, 3, 4, 'x'};
+    const unsigned char high_bit_length[] = {0x82, 0xFF, 0x80, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4};
+    const unsigned char unmasked_client_frame[] = {0x81, 0x01, 'x'};
+    const unsigned char masked_server_frame[] = {0x81, 0x81, 1, 2, 3, 4, 'x'};
+    const unsigned char one_byte_close[] = {0x88, 0x81, 1, 2, 3, 4, 'x' ^ 1};
+    const unsigned char forbidden_close_code[] = {0x88, 0x82, 1, 2, 3, 4, 0x02, 0xEF};
+    const unsigned char invalid_close_utf8[] = {0x88, 0x83, 1, 2, 3, 4, 0x02, 0xEA, 0xC1};
+    assert_frame_rejected(rsv_set, sizeof(rsv_set), BB_WEBSOCKET_SERVER);
+    assert_frame_rejected(reserved_opcode, sizeof(reserved_opcode), BB_WEBSOCKET_SERVER);
+    assert_frame_rejected(fragmented_ping, sizeof(fragmented_ping), BB_WEBSOCKET_SERVER);
+    assert_frame_rejected(oversized_ping, sizeof(oversized_ping), BB_WEBSOCKET_SERVER);
+    assert_frame_rejected(nonminimal_length, sizeof(nonminimal_length), BB_WEBSOCKET_SERVER);
+    assert_frame_rejected(high_bit_length, sizeof(high_bit_length), BB_WEBSOCKET_SERVER);
+    assert_frame_rejected(unmasked_client_frame, sizeof(unmasked_client_frame), BB_WEBSOCKET_SERVER);
+    assert_frame_rejected(masked_server_frame, sizeof(masked_server_frame), BB_WEBSOCKET_CLIENT);
+    assert_frame_rejected(one_byte_close, sizeof(one_byte_close), BB_WEBSOCKET_SERVER);
+    assert_frame_rejected(forbidden_close_code, sizeof(forbidden_close_code), BB_WEBSOCKET_SERVER);
+    assert_frame_rejected(invalid_close_utf8, sizeof(invalid_close_utf8), BB_WEBSOCKET_SERVER);
+}
+
+void test_outbound_control_and_text_validation(void)
+{
+    printf("\tTesting outbound WebSocket payload validation...\n");
+    bb_async_connection_t *async_conn = create_test_connection();
+    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_SERVER);
+    char oversized_reason[125];
+    memset(oversized_reason, 'r', sizeof(oversized_reason) - 1);
+    oversized_reason[sizeof(oversized_reason) - 1] = '\0';
+    char oversized_ping[126];
+    memset(oversized_ping, 'p', sizeof(oversized_ping));
+    const char invalid_text[] = {(char)0xC0, '\0'};
+    BB_ASSERT(bb_websocket_queue_ping(ws, oversized_ping, sizeof(oversized_ping)).code == BB_ERR_BAD_REQUEST);
+    BB_ASSERT(bb_websocket_queue_close(ws, 1005, NULL).code == BB_ERR_BAD_REQUEST);
+    BB_ASSERT(bb_websocket_queue_close(ws, 1000, oversized_reason).code == BB_ERR_BAD_REQUEST);
+    BB_ASSERT(bb_websocket_queue_text(ws, invalid_text).code == BB_ERR_BAD_REQUEST);
+    bb_websocket_destroy(ws);
+}
+
 void test_invalid_arguments(void)
 {
     printf("\tTesting invalid arguments...\n");
@@ -290,7 +455,7 @@ void test_parse_multiple_frames(void)
     async_conn->connection->buffer_length = sizeof(frames);
     async_conn->connection->buffer_capacity = sizeof(frames);
 
-    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_SERVER);
+    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_CLIENT);
 
     bb_ws_frame_t frame = {0};
 
@@ -336,6 +501,12 @@ int main(void)
     test_websocket_accept_key();
 
     test_parse_multiple_frames();
+
+    test_reject_invalid_rfc6455_frames();
+    test_outbound_control_and_text_validation();
+    test_fragmented_message_reassembly();
+    test_fragmentation_sequence_validation();
+    test_fragmented_text_utf8_validation();
 
     bb_runtime_destroy(bb_runtime_default());
     printf("All tests passed.\n");

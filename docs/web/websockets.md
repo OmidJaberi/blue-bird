@@ -271,3 +271,18 @@ The WebSocket implementation is designed to provide:
 - shared runtime integration
 - minimal API surface
 - efficient frame processing
+
+# Protocol validation and message handling
+
+Blue-Bird validates incoming frames against the RFC 6455 framing rules:
+
+- RSV bits must be zero unless an extension is negotiated (extensions are not currently negotiated).
+- Only continuation, text, binary, Close, Ping, and Pong opcodes are accepted.
+- Client-to-server frames must be masked; server-to-client frames must not be masked.
+- Extended payload lengths must use their shortest encoding, and the high bit of a 64-bit length must be zero.
+- Control frames must be final and contain no more than 125 payload bytes.
+- Close payloads must have a valid status code, cannot contain a one-byte payload, and their reason must be valid UTF-8.
+
+Fragmented text and binary messages are reassembled before the message callback runs. Continuation ordering is checked, and Ping/Pong/Close control frames may be interleaved without disturbing an in-progress fragmented message. Text messages are validated as UTF-8 after reassembly; invalid frames cause a protocol Close response (1002), while invalid text/close-reason UTF-8 uses 1007.
+
+The send helpers currently emit complete data messages rather than exposing a public fragmented-send API. Incoming frames and reassembled messages are currently limited to 64 MiB; control-frame helpers enforce the 125-byte payload limit. Close codes and reasons are validated, and close reasons longer than 123 UTF-8 bytes are rejected rather than silently truncated.

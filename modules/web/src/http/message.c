@@ -96,7 +96,7 @@ void bb_message_set_start_line(bb_http_message_t *msg, const char *start_line)
 const char *bb_message_get_header(bb_http_message_t *msg, const char *name)
 {
     for (int i = 0; i < msg->header_count; i++)
-        if (strcmp(msg->headers[i].name, name) == 0)
+        if (bb_strcasecmp(msg->headers[i].name, name) == 0)
             return msg->headers[i].value;
     return NULL;
 }
@@ -105,7 +105,7 @@ void bb_message_set_header(bb_http_message_t *msg, const char *name, const char 
 {
     for (int i = 0; i < msg->header_count; i++)
     {
-        if (strcmp(msg->headers[i].name, name) == 0)
+        if (bb_strcasecmp(msg->headers[i].name, name) == 0)
         {
             char *new_value = bb_strdup(value);
             if (!new_value)

@@ -1891,7 +1891,7 @@ static void websocket_shutdown_with_live_sessions_test(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Strict RFC 6455 conformance (known gaps: opt in with BB_WS_STRICT_RFC=1) */
+/* Strict RFC 6455 conformance (opt in with BB_WS_STRICT_RFC=1). */
 /* ------------------------------------------------------------------ */
 
 static int strict_failures = 0;

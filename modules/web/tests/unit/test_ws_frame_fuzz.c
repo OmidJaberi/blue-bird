@@ -88,70 +88,54 @@ static size_t pick_length(bool allow_large)
 
 static void stream_generate(model_stream_t *s, size_t max_frames, bool allow_large)
 {
-    static const uint8_t opcodes[] = {0x0, 0x1, 0x2, 0x8, 0x9, 0xA, 0x3, 0xB};
-
+    static const uint8_t opcodes[] = {0x0, 0x1, 0x2, 0x9, 0xA};
     memset(s, 0, sizeof(*s));
     s->count = 1 + rnd((uint32_t)max_frames);
 
-    /* worst case size: 14 header bytes + payload per frame */
     size_t cap = 0;
     for (size_t i = 0; i < s->count; i++)
     {
-        s->frames[i].len = pick_length(allow_large);
-        cap += 14 + s->frames[i].len;
+        model_frame_t *f = &s->frames[i];
+        f->opcode = opcodes[rnd((uint32_t)sizeof(opcodes))];
+        f->fin = f->opcode >= 0x8 ? 1 : (uint8_t)rnd(2);
+        f->masked = 1; /* Harness uses server mode: client frames must be masked. */
+        f->len = pick_length(allow_large);
+        if (f->opcode >= 0x8 && f->len > 125) f->len = 125;
+        cap += 14 + (size_t)f->len;
+        f->payload = malloc((size_t)f->len + 1);
+        BB_ASSERT(f->payload != NULL);
+        for (uint64_t k = 0; k < f->len; k++)
+            f->payload[k] = (uint8_t)rnd64();
     }
 
-    s->bytes = malloc(cap);
+    s->bytes = malloc(cap ? cap : 1);
     BB_ASSERT(s->bytes != NULL);
-
     for (size_t i = 0; i < s->count; i++)
     {
         model_frame_t *f = &s->frames[i];
-        f->fin = (uint8_t)rnd(2);
-        f->opcode = opcodes[rnd((uint32_t)sizeof(opcodes))];
-        f->masked = (uint8_t)rnd(2);
-        f->payload = malloc(f->len + 1);
-        BB_ASSERT(f->payload != NULL);
-
-        for (uint64_t k = 0; k < f->len; k++)
-            f->payload[k] = (uint8_t)rnd64();
-
         uint8_t *out = s->bytes + s->len;
         size_t pos = 0;
-
         out[pos++] = (uint8_t)((f->fin << 7) | f->opcode);
-
-        uint8_t mask_bit = f->masked ? 0x80 : 0x00;
-        if (f->len < 126)
+        if (f->len < 126) out[pos++] = 0x80 | (uint8_t)f->len;
+        else if (f->len <= 0xffff)
         {
-            out[pos++] = mask_bit | (uint8_t)f->len;
-        }
-        else if (f->len <= 0xFFFF)
-        {
-            out[pos++] = mask_bit | 126;
+            out[pos++] = 0x80 | 126;
             out[pos++] = (uint8_t)(f->len >> 8);
-            out[pos++] = (uint8_t)(f->len & 0xFF);
+            out[pos++] = (uint8_t)f->len;
         }
         else
         {
-            out[pos++] = mask_bit | 127;
+            out[pos++] = 0x80 | 127;
             for (int shift = 56; shift >= 0; shift -= 8)
                 out[pos++] = (uint8_t)(f->len >> shift);
         }
-
-        uint8_t key[4] = {0, 0, 0, 0};
-        if (f->masked)
-        {
-            for (int k = 0; k < 4; k++)
-                key[k] = (uint8_t)rnd64();
-            memcpy(out + pos, key, 4);
-            pos += 4;
-        }
-
+        uint8_t key[4];
+        for (int k = 0; k < 4; k++) key[k] = (uint8_t)rnd64();
+        memcpy(out + pos, key, 4);
+        pos += 4;
         for (uint64_t k = 0; k < f->len; k++)
-            out[pos + k] = f->masked ? (uint8_t)(f->payload[k] ^ key[k & 3]) : f->payload[k];
+            out[pos + k] = (uint8_t)(f->payload[k] ^ key[k & 3]);
         pos += (size_t)f->len;
-
         s->len += pos;
         f->wire_end = s->len;
     }
