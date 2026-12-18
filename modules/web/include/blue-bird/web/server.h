@@ -154,6 +154,10 @@ int bb_server_enable_metrics(bb_server_t *server, const char *path);
  * flight are cut off, WebSocket sessions get no close frame). Valid in every
  * state; during a shutdown it cancels the shutdown, and its on_done callback is
  * not called. Use bb_server_shutdown() first for an orderly stop.
+ *
+ * May be called from a route handler or middleware. The teardown is then
+ * deferred until that request has been dispatched, so `server` stays valid
+ * for the rest of the handler; the connection is dropped afterwards.
  */
 void bb_server_destroy(bb_server_t *server);
 

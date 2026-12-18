@@ -52,6 +52,13 @@ struct bb_server {
     uint32_t keepalive_max_requests;    // per connection; 0 = unlimited
     bb_task_t *keepalive_sweep_task;    // closes idle persistent connections; created with the first one
 
+    /* Set while user code (handlers, middleware) runs on behalf of a connection.
+     * bb_server_destroy() called meanwhile is deferred until the outermost
+     * dispatch unwinds, so the server and the connection data stay valid for
+     * the callers further up the stack. */
+    uint32_t dispatch_depth;
+    bool destroy_pending;
+
     bb_server_state_t state;
     bb_task_t *shutdown_task;           // polls for the drain to finish / the grace period to end
     int64_t shutdown_deadline_ms;       // monotonic; whatever is still open then is closed

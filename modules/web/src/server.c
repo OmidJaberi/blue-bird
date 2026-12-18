@@ -224,7 +224,9 @@ static void _server_on_disconnect(void *userdata)
 }
 
 static bb_read_status_t _server_read_step(void *userdata);
+static bb_read_status_t _server_read_step_impl(bb_server_task_data_t *data);
 static void _server_read_error(bb_error_t err, void *userdata);
+static void _server_destroy_now(bb_server_t *server);
 
 /* ------------------------------------------------------------------------ */
 /* Persistent connections                                                    */
@@ -670,9 +672,33 @@ bb_error_t _run_request_pipeline(bb_server_t *server, bb_async_connection_t *asy
     }
 }
 
+/*
+ * Runs one read step with the server pinned. A handler or middleware may call
+ * bb_server_destroy(); that is recorded and carried out here, once the step is
+ * over, because the step (and its callers) still use the server and `data`.
+ *
+ * If the server was destroyed, `data` is gone as well: report DONE so no caller
+ * goes on to touch it (the read error path would).
+ */
 static bb_read_status_t _server_read_step(void *userdata)
 {
     bb_server_task_data_t *data = userdata;
+    bb_server_t *server = data->server;
+
+    server->dispatch_depth++;
+    bb_read_status_t status = _server_read_step_impl(data);
+    server->dispatch_depth--;
+
+    if (server->dispatch_depth == 0 && server->destroy_pending)
+    {
+        _server_destroy_now(server);
+        return (bb_read_status_t){ BB_READ_DONE, BB_SUCCESS() };
+    }
+    return status;
+}
+
+static bb_read_status_t _server_read_step_impl(bb_server_task_data_t *data)
+{
     bb_async_connection_t *async_conn = data->async_conn;
     bb_connection_t *conn = async_conn->connection;
 
@@ -1188,6 +1214,18 @@ void bb_server_destroy(bb_server_t *server)
         return;
     }
 
+    /* Called from a handler or middleware: finish the current dispatch first. */
+    if (server->dispatch_depth > 0)
+    {
+        server->destroy_pending = true;
+        return;
+    }
+
+    _server_destroy_now(server);
+}
+
+static void _server_destroy_now(bb_server_t *server)
+{
     /* Whatever shutdown was under way is over; its callback is not called. */
     server->shutdown_cb = NULL;
     server->shutdown_userdata = NULL;
