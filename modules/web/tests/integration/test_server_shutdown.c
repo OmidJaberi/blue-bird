@@ -473,6 +473,108 @@ static void test_callback_may_destroy_the_server(void)
     fixture_destroy(&f);
 }
 
+/* Handlers and middleware may destroy the server they are running in. */
+static fixture_t *g_destroyer;
+static int g_destroy_calls;
+
+static bb_error_t destroy_handler(bb_request_t *req, bb_response_t *res)
+{
+    (void)req;
+    bb_response_set_header(res, "Content-Type", "text/plain");
+    bb_response_set_body(res, "bye");
+
+    g_destroy_calls++;
+    bb_server_destroy(g_destroyer->server);
+    g_destroyer->server = NULL;
+
+    /* The destroy is deferred: the response can still be built. */
+    bb_response_set_status(res, 200);
+    return BB_SUCCESS();
+}
+
+static void test_handler_may_destroy_the_server(void)
+{
+    printf("\tTesting a handler may destroy the server...\n");
+
+    fixture_t f;
+    fixture_init(&f, true);
+    g_destroyer = &f;
+    g_destroy_calls = 0;
+    bb_server_add_route(f.server, "GET", "/destroy", destroy_handler);
+
+    int fd = raw_client_open(TEST_PORT);
+    stream_t s = {0};
+    client_send(fd, "GET /destroy HTTP/1.1\r\nHost: x\r\n\r\n");
+    run_for(f.runtime, 200);
+
+    BB_ASSERT(g_destroy_calls == 1);
+    BB_ASSERT(f.server == NULL);
+    BB_ASSERT(await_close(f.runtime, fd, &s, 500));
+    BB_ASSERT(!port_accepts());
+
+    close(fd);
+    fixture_destroy(&f);
+}
+
+static void test_pipelined_request_may_destroy_the_server(void)
+{
+    printf("\tTesting a pipelined (keep-alive) request may destroy the server...\n");
+
+    fixture_t f;
+    fixture_init(&f, true);
+    g_destroyer = &f;
+    g_destroy_calls = 0;
+    bb_server_add_route(f.server, "GET", "/destroy", destroy_handler);
+
+    /* The second request is already buffered when the first response is
+     * written, so it runs from the write-completion path. */
+    int fd = raw_client_open(TEST_PORT);
+    stream_t s = {0};
+    client_send(fd, GET_PING "GET /destroy HTTP/1.1\r\nHost: x\r\n\r\n");
+    run_for(f.runtime, 200);
+
+    BB_ASSERT(g_destroy_calls == 1);
+    BB_ASSERT(f.server == NULL);
+    BB_ASSERT(await_close(f.runtime, fd, &s, 500));
+
+    close(fd);
+    fixture_destroy(&f);
+}
+
+static bb_error_t destroy_middleware(bb_request_t *req, bb_response_t *res)
+{
+    (void)req;
+    (void)res;
+
+    g_destroy_calls++;
+    bb_server_destroy(g_destroyer->server);
+    g_destroyer->server = NULL;
+    return BB_SUCCESS();
+}
+
+static void test_middleware_may_destroy_the_server(void)
+{
+    printf("\tTesting middleware may destroy the server...\n");
+
+    fixture_t f;
+    fixture_init(&f, true);
+    g_destroyer = &f;
+    g_destroy_calls = 0;
+    bb_server_use_pre_middleware(f.server, destroy_middleware);
+
+    int fd = raw_client_open(TEST_PORT);
+    stream_t s = {0};
+    client_send(fd, GET_PING);
+    run_for(f.runtime, 200);
+
+    BB_ASSERT(g_destroy_calls == 1);
+    BB_ASSERT(f.server == NULL);
+    BB_ASSERT(await_close(f.runtime, fd, &s, 500));
+
+    close(fd);
+    fixture_destroy(&f);
+}
+
 static void test_destroy_without_shutdown_still_works(void)
 {
     printf("\tTesting plain destroy of a running server with open connections...\n");
@@ -516,6 +618,9 @@ int main(void)
     test_websocket_sessions_are_told_goodbye();
     test_destroy_during_shutdown();
     test_callback_may_destroy_the_server();
+    test_handler_may_destroy_the_server();
+    test_pipelined_request_may_destroy_the_server();
+    test_middleware_may_destroy_the_server();
     test_destroy_without_shutdown_still_works();
 
     printf("All server shutdown tests passed.\n");
