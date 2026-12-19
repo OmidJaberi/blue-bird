@@ -21,6 +21,15 @@ bb_runtime_t *bb_runtime_default(void);
 
 bb_runtime_t *bb_runtime_create(void);
 
+/*
+ * Destroys the runtime and finalises every task still owned by it.
+ *
+ * May be called from a task callback (run or cleanup) while the runtime is
+ * dispatching: the teardown is then deferred until the outermost
+ * bb_runtime_tick()/bb_runtime_run() returns, and tasks that had not run yet
+ * are not run. Calling it again meanwhile, or from a cleanup callback during
+ * the teardown, is a no-op. Not thread-safe.
+ */
 void bb_runtime_destroy(bb_runtime_t *runtime);
 
 void bb_runtime_run(bb_runtime_t *runtime);

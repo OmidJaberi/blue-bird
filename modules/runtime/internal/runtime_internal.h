@@ -47,6 +47,16 @@ struct bb_runtime {
     _bb_runtime_watcher_t *free_watchers;    // released nodes, reused to avoid malloc churn
 
     bb_timer_heap_t *timers; // min-heap keyed by next_fire_ms, grown as needed
+
+    /* Destruction safety. Task callbacks (run and cleanup) execute inside
+     * bb_runtime_tick()/bb_runtime_run() and may call bb_runtime_destroy().
+     * While dispatch_depth > 0 that is only recorded; the teardown happens
+     * when the outermost tick/run returns, so the loops above it never see a
+     * freed runtime. `destroying` makes a destroy from a cleanup callback that
+     * runs during teardown a no-op instead of a second teardown. */
+    unsigned dispatch_depth;
+    bool destroy_pending;
+    bool destroying;
 };
 
 

@@ -220,12 +220,28 @@ bb_runtime_t *bb_runtime_create(void)
     return runtime;
 }
 
+static void _bb_runtime_destroy_now(bb_runtime_t *runtime);
+
 void bb_runtime_destroy(bb_runtime_t *runtime)
 {
-    if (!runtime)
+    if (!runtime || runtime->destroying)
     {
         return;
     }
+
+    // Called from a task callback: finish the current dispatch first.
+    if (runtime->dispatch_depth > 0)
+    {
+        runtime->destroy_pending = true;
+        return;
+    }
+
+    _bb_runtime_destroy_now(runtime);
+}
+
+static void _bb_runtime_destroy_now(bb_runtime_t *runtime)
+{
+    runtime->destroying = true;
 
     // Clean-up scheduler:
     bb_task_t *task;
@@ -463,13 +479,8 @@ static int _bb_runtime_next_timeout_ms(bb_runtime_t *runtime)
     return (int)delta;
 }
 
-void bb_runtime_tick(bb_runtime_t *runtime)
+static void _bb_runtime_tick_impl(bb_runtime_t *runtime)
 {
-    if (!runtime)
-    {
-        return;
-    }
-
     int wait_timeout = bb_scheduler_is_empty(runtime->scheduler) ? _bb_runtime_next_timeout_ms(runtime) : 0;
 
     // Schedule FD Events
@@ -481,7 +492,7 @@ void bb_runtime_tick(bb_runtime_t *runtime)
     // Execute scheduled tasks
     bb_task_t *task;
 
-    while (atomic_load_explicit(&runtime->running, memory_order_acquire) && (task = bb_scheduler_next(runtime->scheduler)))
+    while (!runtime->destroy_pending && atomic_load_explicit(&runtime->running, memory_order_acquire) && (task = bb_scheduler_next(runtime->scheduler)))
     {
         task->state &= ~BB_TASK_SCHEDULED;
 
@@ -496,19 +507,42 @@ void bb_runtime_tick(bb_runtime_t *runtime)
     }
 }
 
+/* Leaves one dispatch level; carries out a destroy requested meanwhile. */
+static void _bb_runtime_dispatch_leave(bb_runtime_t *runtime)
+{
+    if (--runtime->dispatch_depth == 0 && runtime->destroy_pending)
+    {
+        _bb_runtime_destroy_now(runtime);
+    }
+}
+
+void bb_runtime_tick(bb_runtime_t *runtime)
+{
+    if (!runtime || runtime->destroying)
+    {
+        return;
+    }
+
+    runtime->dispatch_depth++;
+    _bb_runtime_tick_impl(runtime);
+    _bb_runtime_dispatch_leave(runtime);
+}
+
 void bb_runtime_run(bb_runtime_t *runtime)
 {
-    if (!runtime)
+    if (!runtime || runtime->destroying)
     {
         return;
     }
 
     atomic_store_explicit(&runtime->running, true, memory_order_release);
 
-    while (atomic_load_explicit(&runtime->running, memory_order_acquire))
+    runtime->dispatch_depth++;
+    while (!runtime->destroy_pending && atomic_load_explicit(&runtime->running, memory_order_acquire))
     {
-        bb_runtime_tick(runtime);
+        _bb_runtime_tick_impl(runtime);
     }
+    _bb_runtime_dispatch_leave(runtime);
 }
 
 void bb_runtime_set_running(bb_runtime_t *runtime)
