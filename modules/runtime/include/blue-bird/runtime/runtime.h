@@ -29,6 +29,13 @@ bb_runtime_t *bb_runtime_create(void);
  * bb_runtime_tick()/bb_runtime_run() returns, and tasks that had not run yet
  * are not run. Calling it again meanwhile, or from a cleanup callback during
  * the teardown, is a no-op. Not thread-safe.
+ *
+ * Tasks still pending are finalised with BB_TASK_RES_SHUTDOWN. Their cleanup
+ * callbacks may call back into the runtime, with limits: creating tasks
+ * (schedule/watch/interval/timeout) returns NULL, and bb_runtime_cancel_task()
+ * / bb_runtime_unwatch_fd() only fire the cleanup of tasks that have not been
+ * torn down yet; the order between tasks is unspecified, so an owner must drop
+ * its pointer to a task in that task's own cleanup.
  */
 void bb_runtime_destroy(bb_runtime_t *runtime);
 

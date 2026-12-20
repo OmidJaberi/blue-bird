@@ -31,6 +31,15 @@ void bb_task_destroy(bb_task_t *task);
 
 int bb_task_cancel(bb_task_t *task);
 
+/* Runtime teardown only. Marks the task cancelled and fires its cleanup
+ * (BB_TASK_RES_CANCELLED) like bb_task_cancel(), but leaves BB_TASK_PERSISTENT
+ * alone: the teardown loops still own the task and free it exactly once. */
+int bb_task_cancel_in_place(bb_task_t *task);
+
+/* Runtime teardown only: finalises with BB_TASK_RES_SHUTDOWN (a no-op if the
+ * task was already finalised), then frees the task. */
+void bb_task_shutdown(bb_task_t *task);
+
 void bb_task_execute(bb_task_t *task);
 
 #endif

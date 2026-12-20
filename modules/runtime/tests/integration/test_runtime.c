@@ -1778,8 +1778,7 @@ static void test_cleanup_result_codes(void)
 
     // Still pending when the runtime is destroyed: finalized exactly once,
     // never run, and not reported as a user cancellation.
-    // (BB_TASK_RES_SHUTDOWN exists but isn't produced anywhere yet; today
-    // this path reports COMPLETED. Tighten this assert if that changes.)
+    // It is reported as BB_TASK_RES_SHUTDOWN.
     ac_reset();
     runtime = bb_runtime_create();
     BB_ASSERT(runtime != NULL);
@@ -1791,7 +1790,7 @@ static void test_cleanup_result_codes(void)
 
     BB_ASSERT(ac_run_count == 0);
     BB_ASSERT(ac_cleanup_count == 1);
-    BB_ASSERT(ac_last_result != BB_TASK_RES_CANCELLED);
+    BB_ASSERT(ac_last_result == BB_TASK_RES_SHUTDOWN);
 }
 
 // --- double cancel ------------------------------------------------------

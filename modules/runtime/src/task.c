@@ -45,6 +45,30 @@ void bb_task_destroy(bb_task_t *task)
     free(task);
 }
 
+void bb_task_shutdown(bb_task_t *task)
+{
+    if (!task)
+    {
+        return;
+    }
+
+    _bb_task_finalize(task, BB_TASK_RES_SHUTDOWN);   // no-op if already finalized
+    free(task);
+}
+
+int bb_task_cancel_in_place(bb_task_t *task)
+{
+    if (!task)
+    {
+        return -1;
+    }
+
+    task->state |= BB_TASK_CANCELLED;
+    _bb_task_finalize(task, BB_TASK_RES_CANCELLED);
+
+    return 0;
+}
+
 void bb_task_execute(bb_task_t *task)
 {
     if (!task || !task->config.run || (task->state & BB_TASK_CANCELLED))

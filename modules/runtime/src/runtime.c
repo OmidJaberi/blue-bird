@@ -229,6 +229,12 @@ void bb_runtime_destroy(bb_runtime_t *runtime)
         return;
     }
 
+    // Never hand out a runtime that is going away.
+    if (runtime == g_runtime)
+    {
+        g_runtime = NULL;
+    }
+
     // Called from a task callback: finish the current dispatch first.
     if (runtime->dispatch_depth > 0)
     {
@@ -241,6 +247,11 @@ void bb_runtime_destroy(bb_runtime_t *runtime)
 
 static void _bb_runtime_destroy_now(bb_runtime_t *runtime)
 {
+    /* From here on the teardown loops own every task. Cleanup callbacks that
+     * run inside them may still call the runtime, but only cancellation is
+     * honoured, and only logically (see bb_runtime_cancel_task()); creating
+     * tasks fails. Nothing is re-queued, so nothing can be leaked or freed
+     * twice. Tasks end with BB_TASK_RES_SHUTDOWN unless already cancelled. */
     runtime->destroying = true;
 
     // Clean-up scheduler:
@@ -258,7 +269,7 @@ static void _bb_runtime_destroy_now(bb_runtime_t *runtime)
             continue;
         }
 
-        bb_task_destroy(task);
+        bb_task_shutdown(task);
     }
 
     // Clean-up watchers
@@ -277,7 +288,7 @@ static void _bb_runtime_destroy_now(bb_runtime_t *runtime)
 
             bb_poller_unregister(runtime->poller, watcher->fd, watcher->events);
             _bb_runtime_watcher_remove(runtime, watcher);
-            bb_task_destroy(watched);
+            bb_task_shutdown(watched);
         }
     }
 
@@ -293,7 +304,7 @@ static void _bb_runtime_destroy_now(bb_runtime_t *runtime)
     {
         bb_timer_t *timer = bb_timer_heap_at(runtime->timers, i);
 
-        bb_task_destroy(timer->task);
+        bb_task_shutdown(timer->task);
     }
     bb_timer_heap_destroy(runtime->timers);
 
@@ -311,7 +322,7 @@ static void _bb_runtime_destroy_now(bb_runtime_t *runtime)
 
 bb_task_t *bb_runtime_schedule_ex(bb_runtime_t *runtime, const bb_task_config_t *config)
 {
-    if (!runtime)
+    if (!runtime || runtime->destroying)
     {
         return NULL;
     }
@@ -325,7 +336,7 @@ bb_task_t *bb_runtime_schedule_ex(bb_runtime_t *runtime, const bb_task_config_t 
 
     if (bb_scheduler_schedule(runtime->scheduler, task) != 0)
     {
-        bb_task_destroy(task);
+        bb_task_shutdown(task);
         task = NULL;
     }
     return task;
@@ -354,6 +365,13 @@ int bb_runtime_cancel_task(bb_runtime_t *runtime, bb_task_t *task)
     if (!runtime || !task)
     {
         return -1;
+    }
+
+    /* During teardown the task stays where it is (queue, table or heap) and
+     * the teardown loops free it; only its cleanup fires now. */
+    if (runtime->destroying)
+    {
+        return bb_task_cancel_in_place(task);
     }
 
     if (bb_task_cancel(task) != 0)
@@ -649,7 +667,7 @@ static int _watch_fd(bb_runtime_t *runtime, bb_socket_t fd, int events, bb_watch
 
 bb_task_t *bb_runtime_watch_fd_ex(bb_runtime_t *runtime, bb_socket_t fd, int events, bb_watch_mode_t mode, const bb_task_config_t *config)
 {
-    if (!runtime)
+    if (!runtime || runtime->destroying)
     {
         return NULL;
     }
@@ -677,6 +695,21 @@ int bb_runtime_unwatch_fd(bb_runtime_t *runtime, bb_socket_t fd)
     }
 
     int res = -1;
+
+    if (runtime->destroying)
+    {
+        /* Logical cancel only: the teardown loops still own these watchers. */
+        for (_bb_runtime_watcher_t *w = _bb_runtime_fd_chain(runtime, fd); w; w = w->chain_next)
+        {
+            if (w->fd == fd)
+            {
+                res = 0;
+                bb_task_cancel_in_place(w->task);
+            }
+        }
+        return res;
+    }
+
     bb_poller_unregister(runtime->poller, fd, BB_EVENT_READ | BB_EVENT_WRITE);
 
     for (;;)
@@ -709,7 +742,7 @@ int bb_runtime_unwatch_fd(bb_runtime_t *runtime, bb_socket_t fd)
 
 bb_task_t *bb_runtime_set_interval_ex(bb_runtime_t *runtime, uint64_t interval_ms, const bb_task_config_t *config)
 {
-    if (!runtime)
+    if (!runtime || runtime->destroying)
     {
         return NULL;
     }
@@ -735,7 +768,7 @@ bb_task_t *bb_runtime_set_interval_ex(bb_runtime_t *runtime, uint64_t interval_m
 
 bb_task_t *bb_runtime_set_timeout_ex(bb_runtime_t *runtime, uint64_t timeout_ms, const bb_task_config_t *config)
 {
-    if (!runtime)
+    if (!runtime || runtime->destroying)
     {
         return NULL;
     }
