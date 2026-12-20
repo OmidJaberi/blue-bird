@@ -9,10 +9,9 @@
 #include <blue-bird/error/assert.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "blue-bird/runtime/runtime.h"
+#include "blue-bird/utils/platform.h"
 
 typedef struct
 {
@@ -190,7 +189,7 @@ typedef struct
 {
     probe_t probe;
     bb_task_t **cancel_slot;    /* owner pointer to a task cancelled from this cleanup; NULL once it is gone */
-    bb_socket_t unwatch_fd;     /* unwatched from this task's cleanup (-1 = none) */
+    bb_socket_t unwatch_fd;     /* unwatched from this task's cleanup (BB_INVALID_SOCKET = none) */
     int created_something;      /* a creation call returned non-NULL */
     int cancel_rc;
     int unwatch_rc;
@@ -213,10 +212,10 @@ static void reentrant_cleanup(bb_task_t *task, void *userdata, bb_task_result_t 
     {
         r->cancel_rc = bb_runtime_cancel_task(r->probe.runtime, *r->cancel_slot);
     }
-    if (r->unwatch_fd >= 0)
+    if (!bb_socket_is_invalid(r->unwatch_fd))
     {
         bb_socket_t fd = r->unwatch_fd;
-        r->unwatch_fd = -1;
+        r->unwatch_fd = BB_INVALID_SOCKET;
         r->unwatch_rc = bb_runtime_unwatch_fd(r->probe.runtime, fd);
     }
 
@@ -236,7 +235,7 @@ static reentrant_t reentrant_make(bb_runtime_t *rt)
     reentrant_t r;
     memset(&r, 0, sizeof(r));
     r.probe.runtime = rt;
-    r.unwatch_fd = -1;
+    r.unwatch_fd = BB_INVALID_SOCKET;
     r.cancel_rc = r.unwatch_rc = -2;
     return r;
 }
@@ -253,8 +252,8 @@ static void test_cleanup_cancels_timer_during_teardown(void)
     bb_runtime_t *rt = bb_runtime_create();
     BB_ASSERT(rt);
 
-    int p[2];
-    BB_ASSERT(pipe(p) == 0);
+    bb_socket_t p[2];
+    BB_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, p) == 0);
 
     bb_task_t *victim_task = NULL;
     probe_t victim = { .runtime = rt, .slot = &victim_task };
@@ -276,8 +275,8 @@ static void test_cleanup_cancels_timer_during_teardown(void)
     BB_ASSERT(victim.last_result == BB_TASK_RES_CANCELLED);
     BB_ASSERT(!watcher.created_something);
 
-    close(p[0]);
-    close(p[1]);
+    bb_socket_close(p[0]);
+    bb_socket_close(p[1]);
 }
 
 static void test_cleanup_cancels_sibling_timer_during_teardown(void)
@@ -323,7 +322,7 @@ static void test_cleanup_unwatches_fd_during_teardown(void)
     bb_runtime_t *rt = bb_runtime_create();
     BB_ASSERT(rt);
 
-    int sv[2];
+    bb_socket_t sv[2];
     BB_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
 
     /* Two watchers on one fd; chains keep registration order, so the actor is
@@ -344,8 +343,8 @@ static void test_cleanup_unwatches_fd_during_teardown(void)
     BB_ASSERT(victim.cleaned == 1);
     BB_ASSERT(victim.last_result == BB_TASK_RES_CANCELLED);
 
-    close(sv[0]);
-    close(sv[1]);
+    bb_socket_close(sv[0]);
+    bb_socket_close(sv[1]);
 }
 
 static void test_cancel_of_queued_persistent_task_during_teardown(void)
@@ -390,8 +389,8 @@ static void test_shutdown_result_for_pending_tasks(void)
     bb_runtime_t *rt = bb_runtime_create();
     BB_ASSERT(rt);
 
-    int p[2];
-    BB_ASSERT(pipe(p) == 0);
+    bb_socket_t p[2];
+    BB_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, p) == 0);
 
     probe_t queued = { .runtime = rt };
     probe_t timeout = { .runtime = rt };
@@ -413,8 +412,8 @@ static void test_shutdown_result_for_pending_tasks(void)
     BB_ASSERT(interval.cleaned == 1 && interval.last_result == BB_TASK_RES_SHUTDOWN);
     BB_ASSERT(watcher.cleaned == 1 && watcher.last_result == BB_TASK_RES_SHUTDOWN);
 
-    close(p[0]);
-    close(p[1]);
+    bb_socket_close(p[0]);
+    bb_socket_close(p[1]);
 }
 
 static void test_ran_task_still_reports_completed(void)
@@ -461,6 +460,7 @@ static void test_default_runtime_is_not_reused_after_destroy(void)
 int main(void)
 {
     printf("Starting runtime destroy tests...\n");
+    BB_ASSERT(bb_platform_net_init() == 0);
     test_destroy_from_task_in_tick();
     test_destroy_from_task_in_run();
     test_destroy_from_interval_task();
@@ -474,6 +474,7 @@ int main(void)
     test_shutdown_result_for_pending_tasks();
     test_ran_task_still_reports_completed();
     test_default_runtime_is_not_reused_after_destroy();
+    bb_platform_net_cleanup();
     printf("All runtime destroy tests passed.\n");
     return 0;
 }
