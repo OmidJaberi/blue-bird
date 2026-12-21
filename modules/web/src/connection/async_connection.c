@@ -74,15 +74,16 @@ void bb_async_connection_set_disconnect_callback(bb_async_connection_t *async_co
     async_conn->disconnect_userdata = userdata;
 }
 
-static void _bb_async_connection_handle_disconnect(bb_async_connection_t *async_conn)
+/*
+ * Stops watching the descriptor. Must run while the fd is still open: the poller
+ * deregisters by fd number, and once the number has been closed the kernel-side
+ * registration may survive (epoll keeps an entry as long as another descriptor
+ * -- a dup(), a forked child -- still refers to the same open file), and the
+ * number may be handed out again, so stale readiness would then be delivered to
+ * whichever connection reuses it.
+ */
+static void _bb_async_connection_cancel_tasks(bb_async_connection_t *async_conn)
 {
-    if (!async_conn || async_conn->disconnected)
-    {
-        return;
-    }
-
-    async_conn->disconnected = true;
-
     if (async_conn->read_task)
     {
         bb_runtime_cancel_task(async_conn->runtime, async_conn->read_task);
@@ -92,6 +93,18 @@ static void _bb_async_connection_handle_disconnect(bb_async_connection_t *async_
     {
         bb_runtime_cancel_task(async_conn->runtime, async_conn->write_task);
     }
+}
+
+static void _bb_async_connection_handle_disconnect(bb_async_connection_t *async_conn)
+{
+    if (!async_conn || async_conn->disconnected)
+    {
+        return;
+    }
+
+    async_conn->disconnected = true;
+
+    _bb_async_connection_cancel_tasks(async_conn);
 
     if (async_conn->disconnect)
     {
@@ -176,6 +189,10 @@ void bb_async_connection_close(bb_async_connection_t *async_conn)
     }
 
     _bb_async_guard_enter(async_conn);
+
+    /* Order matters: deregister from the poller, then close the fd, and only
+     * then tell the owner (whose callback may open sockets that reuse the fd). */
+    _bb_async_connection_cancel_tasks(async_conn);
 
     bb_connection_destroy(async_conn->connection);
     async_conn->connection = NULL;
