@@ -23,6 +23,11 @@ struct bb_task
     /* The fd watcher this task is registered as, or NULL. Lets the runtime
      * drop a cancelled task's watcher directly instead of searching for it. */
     struct _bb_runtime_watcher *watcher;
+
+    /* Link in the scheduler's run queue (owned by scheduler.c). A task is in the
+     * queue exactly when BB_TASK_SCHEDULED is set, so the queue needs no nodes of
+     * its own and queueing a task can never fail. */
+    struct bb_task *sched_next;
 };
 
 bb_task_t *bb_task_create(const bb_task_config_t *config);

@@ -3,14 +3,22 @@
 #include "scheduler.h"
 #include "task_internal.h"
 
-typedef struct _bb_task_node {
-    bb_task_t *task;
-    struct _bb_task_node *next;
-} _bb_task_node_t;
-
+/*
+ * FIFO run queue, linked through the tasks themselves (task->sched_next).
+ *
+ * A task is queued at most once -- BB_TASK_SCHEDULED is set while it is in the
+ * queue -- so one link per task is enough. That makes scheduling allocation-free
+ * and therefore infallible: callers such as bb_runtime_cancel_task(), which must
+ * hand a cancelled task over for deferred destruction, have no failure path to
+ * leak through.
+ *
+ * The queue does not own its tasks. A task must not be freed while it is queued
+ * (the runtime's deferred destruction guarantees this); bb_scheduler_destroy()
+ * never dereferences the tasks that are left.
+ */
 typedef struct bb_scheduler {
-    _bb_task_node_t *head;
-    _bb_task_node_t *tail;
+    bb_task_t *head;
+    bb_task_t *tail;
 } bb_scheduler_t;
 
 bb_scheduler_t *bb_scheduler_create(void)
@@ -30,23 +38,7 @@ bb_scheduler_t *bb_scheduler_create(void)
 
 void bb_scheduler_destroy(bb_scheduler_t *scheduler)
 {
-    if (!scheduler)
-    {
-        return;
-    }
-
-    _bb_task_node_t *current = scheduler->head;
-
-    while (current)
-    {
-
-        _bb_task_node_t *next = current->next;
-
-        free(current);
-
-        current = next;
-    }
-
+    /* Queued tasks belong to their owners; nothing to release but the queue. */
     free(scheduler);
 }
 
@@ -62,28 +54,19 @@ int bb_scheduler_schedule(bb_scheduler_t *scheduler, bb_task_t *task)
         return 0;
     }
 
-    _bb_task_node_t *node = malloc(sizeof(*node));
-
-    if (!node)
-    {
-        return -1;
-    }
-
-    node->task = task;
-    node->next = NULL;
-
+    task->sched_next = NULL;
     task->state |= BB_TASK_SCHEDULED;
 
     if (!scheduler->head)
     {
-        scheduler->head = node;
-        scheduler->tail = node;
+        scheduler->head = task;
+        scheduler->tail = task;
 
         return 0;
     }
 
-    scheduler->tail->next = node;
-    scheduler->tail = node;
+    scheduler->tail->sched_next = task;
+    scheduler->tail = task;
 
     return 0;
 }
@@ -95,23 +78,22 @@ bb_task_t *bb_scheduler_next(bb_scheduler_t *scheduler)
         return NULL;
     }
 
-    _bb_task_node_t *node = scheduler->head;
+    bb_task_t *task = scheduler->head;
 
-    scheduler->head = node->next;
+    scheduler->head = task->sched_next;
 
     if (!scheduler->head)
     {
         scheduler->tail = NULL;
     }
 
-    bb_task_t *task = node->task;
-
-    free(node);
+    /* Leave no stale link behind: the task may be queued again right away. */
+    task->sched_next = NULL;
 
     return task;
 }
 
 bool bb_scheduler_is_empty(bb_scheduler_t *scheduler)
 {
-    return (scheduler->head == NULL);
+    return !scheduler || scheduler->head == NULL;
 }

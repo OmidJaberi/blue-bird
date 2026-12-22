@@ -334,11 +334,9 @@ bb_task_t *bb_runtime_schedule_ex(bb_runtime_t *runtime, const bb_task_config_t 
         return NULL;
     }
 
-    if (bb_scheduler_schedule(runtime->scheduler, task) != 0)
-    {
-        bb_task_shutdown(task);
-        task = NULL;
-    }
+    // Queueing is allocation-free and cannot fail for a live runtime and task.
+    bb_scheduler_schedule(runtime->scheduler, task);
+
     return task;
 }
 
