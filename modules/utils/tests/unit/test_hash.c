@@ -1,3 +1,4 @@
+
 #include "blue-bird/utils/hash.h"
 
 #include <blue-bird/error/assert.h>
@@ -134,6 +135,122 @@ void test_hmac_sha256(void)
     BB_ASSERT(strcmp(hex, "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8") == 0);
 }
 
+static void check_sha256(const unsigned char digest[32], const char *expected)
+{
+    char hex[65];
+    digest_to_hex_256(digest, hex);
+    BB_ASSERT(strcmp(hex, expected) == 0);
+}
+
+void test_padding_boundaries(void)
+{
+    printf("\tTesting SHA1/SHA256 padding boundaries...\n");
+
+    static const struct { size_t len; const char *sha1; const char *sha256; } cases[] = {
+        {55, "c1c8bbdc22796e28c0e15163d20899b65621d65a",
+             "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"},
+        {56, "c2db330f6083854c99d4b5bfb6e8f29f201be699",
+             "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"},
+        {63, "03f09f5b158a7a8cdad920bddc29b81c18a551f5",
+             "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"},
+        {64, "0098ba824b5c16427bd7a1122a5a442a25ec644d",
+             "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"},
+        {65, "11655326c708d70319be2610e8a57d9a5b959d3b",
+             "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"},
+    };
+
+    char msg[65];
+    memset(msg, 'a', sizeof(msg));
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        unsigned char d1[20], d256[32];
+        char hex[41];
+
+        bb_sha1(msg, cases[i].len, d1);
+        digest_to_hex(d1, hex);
+        BB_ASSERT(strcmp(hex, cases[i].sha1) == 0);
+
+        bb_sha256(msg, cases[i].len, d256);
+        check_sha256(d256, cases[i].sha256);
+    }
+}
+
+void test_sha256_streaming(void)
+{
+    printf("\tTesting SHA256 streaming...\n");
+
+    unsigned char data[1000], expected[32], actual[32];
+
+    /* Includes zero bytes, so this also covers binary input. */
+    for (size_t i = 0; i < sizeof(data); ++i)
+        data[i] = (unsigned char)(i % 251);
+
+    bb_sha256(data, sizeof(data), expected);
+    check_sha256(expected, "4e4c294b331f7a2099a379bec34b9f9fc03dc46ab465d998f4d683da53487e6d");
+
+    static const size_t chunks[] = {1, 7, 63, 64, 65, 200};
+
+    for (size_t c = 0; c < sizeof(chunks) / sizeof(chunks[0]); ++c)
+    {
+        bb_sha256_ctx ctx;
+        bb_sha256_init(&ctx);
+
+        for (size_t off = 0; off < sizeof(data); off += chunks[c])
+        {
+            size_t left = sizeof(data) - off;
+            bb_sha256_update(&ctx, data + off, left < chunks[c] ? left : chunks[c]);
+            bb_sha256_update(&ctx, data, 0); /* must be a no-op */
+        }
+
+        bb_sha256_final(&ctx, actual);
+        BB_ASSERT(memcmp(actual, expected, 32) == 0);
+    }
+}
+
+void test_hmac_sha256_key_lengths(void)
+{
+    printf("\tTesting HMAC-SHA256 key lengths...\n");
+
+    unsigned char key[131], digest[32];
+
+    bb_hmac_sha256("", 0, "", 0, digest);
+    check_sha256(digest, "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad");
+
+    memset(key, 'k', sizeof(key));
+    bb_hmac_sha256(key, 64, "msg", 3, digest);
+    check_sha256(digest, "d62ad25bb128e96ab6ef43464aaf2bb91b5b85f013381e9ba6be747e8d0911b2");
+    bb_hmac_sha256(key, 65, "msg", 3, digest);
+    check_sha256(digest, "c65585780e821bd312cfaa440c33cb28d6af6b323d4977ae83934834ce589e38");
+
+    /* RFC 4231 test case 6 */
+    const char *msg = "Test Using Larger Than Block-Size Key - Hash Key First";
+    memset(key, 0xaa, sizeof(key));
+    bb_hmac_sha256(key, sizeof(key), msg, strlen(msg), digest);
+    check_sha256(digest, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+}
+
+void test_hmac_sha256_context_reuse(void)
+{
+    printf("\tTesting HMAC-SHA256 streaming and context copy...\n");
+
+    const char *msg = "The quick brown fox jumps over the lazy dog";
+    unsigned char digest[32];
+
+    bb_hmac_sha256_ctx base;
+    bb_hmac_sha256_init(&base, "key", 3);
+
+    /* PBKDF2 relies on copies of a primed context being independent. */
+    for (int i = 0; i < 2; ++i)
+    {
+        bb_hmac_sha256_ctx ctx = base;
+        bb_hmac_sha256_update(&ctx, msg, 10);
+        bb_hmac_sha256_update(&ctx, msg + 10, strlen(msg) - 10);
+        bb_hmac_sha256_final(&ctx, digest);
+        check_sha256(digest, "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+    }
+}
+
 int main(void)
 {
     printf("Running Hash tests...\n");
@@ -151,6 +268,14 @@ int main(void)
     test_sha256_long_vector();
 
     test_hmac_sha256();
+
+    test_padding_boundaries();
+
+    test_sha256_streaming();
+
+    test_hmac_sha256_key_lengths();
+
+    test_hmac_sha256_context_reuse();
 
     printf("All tests passed.\n");
 
