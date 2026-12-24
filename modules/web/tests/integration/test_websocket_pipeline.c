@@ -677,8 +677,17 @@ static void _close_connect_cb(bb_websocket_t *ws, bb_error_t err, void *userdata
     bb_error_t e = bb_websocket_send_text(ws, "before-close");
     BB_ASSERT(!BB_FAILED(e));
 
+    BB_ASSERT(bb_websocket_get_state(ws) == BB_WS_STATE_OPEN);
+
     e = bb_websocket_send_close(ws, 1000, "normal");
     BB_ASSERT(!BB_FAILED(e));
+
+    /* Closing has begun: no new messages and no second Close. */
+    BB_ASSERT(bb_websocket_get_state(ws) != BB_WS_STATE_OPEN);
+    BB_ASSERT(bb_websocket_send_text(ws, "after-close").code == BB_ERR_CONNECTION_CLOSED);
+    BB_ASSERT(bb_websocket_send_binary(ws, "x", 1).code == BB_ERR_CONNECTION_CLOSED);
+    BB_ASSERT(bb_websocket_send_ping(ws, NULL, 0).code == BB_ERR_CONNECTION_CLOSED);
+    BB_ASSERT(bb_websocket_send_close(ws, 1000, NULL).code == BB_ERR_CONNECTION_CLOSED);
 
     close_done = 1;
 }
@@ -725,8 +734,13 @@ static void _handler_close_connect_cb(bb_websocket_t *ws, bb_error_t err, void *
 
 static void _handler_close_client_closed_cb(bb_websocket_t *ws, void *userdata)
 {
-    (void)ws;
     (void)userdata;
+
+    /* The server closed first (peer-initiated Close, echoed by us). By the time
+     * the close callback runs the session is CLOSED and refuses everything. */
+    BB_ASSERT(bb_websocket_get_state(ws) == BB_WS_STATE_CLOSED);
+    BB_ASSERT(bb_websocket_send_text(ws, "late").code != BB_OK);
+    BB_ASSERT(bb_websocket_send_close(ws, 1000, NULL).code != BB_OK);
 
     handler_close_client_closed = 1;
 }

@@ -26,6 +26,12 @@ typedef struct bb_websocket {
     void *pending_connect_data;
     bb_tls_context_t *tls_ctx;
     bb_websocket_mode_t mode;
+
+    /* Lifecycle (see bb_ws_state_t). Zero-initialised to OPEN; a session with
+     * no live connection is reported as CLOSED by bb_websocket_get_state(). */
+    bb_ws_state_t state;
+    bool close_sent;   /* our Close frame has been queued: send at most one */
+
     bb_ws_handler_cb handler; // message_cb
     void *message_userdata;
     bb_ws_pong_cb pong_cb;

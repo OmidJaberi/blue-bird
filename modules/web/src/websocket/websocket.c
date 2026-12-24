@@ -244,6 +244,32 @@ static bool _bb_ws_guard_leave(bb_websocket_t *ws)
     return false;
 }
 
+/* States only move forward: OPEN -> CLOSING -> CLOSED. */
+static void _bb_ws_set_state(bb_websocket_t *ws, bb_ws_state_t state)
+{
+    if (ws && state > ws->state)
+    {
+        ws->state = state;
+    }
+}
+
+bb_ws_state_t bb_websocket_get_state(const bb_websocket_t *ws)
+{
+    if (!ws || ws->state == BB_WS_STATE_CLOSED)
+    {
+        return BB_WS_STATE_CLOSED;
+    }
+
+    /* Never connected, still in the opening handshake, or the connection has
+     * been torn down underneath us. */
+    if (!ws->async_conn || !ws->async_conn->connection || ws->pending_connect_data)
+    {
+        return BB_WS_STATE_CLOSED;
+    }
+
+    return ws->state;
+}
+
 static bb_read_status_t _bb_ws_handshake_read_step(void *userdata)
 {
     _bb_ws_client_task_data_t *data = userdata;
@@ -457,6 +483,8 @@ static void _bb_websocket_handle_disconnect(void *userdata)
     if (!ws)
         return;
 
+    _bb_ws_set_state(ws, BB_WS_STATE_CLOSED);
+
     /* EOF can arrive before the HTTP Upgrade response. In that state the
      * caller is still waiting for connect_cb, not close_cb. Consume the
      * pending operation here because async_connection reports EOF through
@@ -566,6 +594,8 @@ void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb 
         return;
     }
     ws->async_conn = async_conn;
+    ws->state = BB_WS_STATE_OPEN;     /* a new connection starts a new lifecycle */
+    ws->close_sent = false;
 
     bb_async_connection_set_disconnect_callback(async_conn, _bb_websocket_handle_disconnect, ws);
 
@@ -935,6 +965,7 @@ void bb_websocket_destroy(bb_websocket_t *ws)
     if (!ws || ws->destroy_pending) return;
 
     ws->destroy_pending = true;
+    _bb_ws_set_state(ws, BB_WS_STATE_CLOSED);
 
     if (ws->heartbeat_task)
     {
@@ -1021,6 +1052,12 @@ static void _bb_websocket_heartbeat_tick(bb_task_t *task, void *userdata)
     bb_websocket_t *ws = userdata;
 
     if (!ws || !ws->async_conn)
+    {
+        return;
+    }
+
+    /* Once closing has begun the closing handshake owns the connection. */
+    if (ws->state != BB_WS_STATE_OPEN)
     {
         return;
     }
@@ -1257,6 +1294,18 @@ bb_error_t bb_websocket_queue_frame(bb_websocket_t *ws, const bb_ws_frame_t *fra
         return BB_ERROR(BB_ERR_NETWORK, "Connection doesn't exist.");
     bb_connection_t *conn = ws->async_conn->connection;
 
+    /* At most one Close frame, and nothing else once closing has begun
+     * (RFC 6455 5.5.1: no data frames after a Close). */
+    if (frame->opcode == BB_WS_CLOSE)
+    {
+        if (ws->close_sent)
+            return BB_ERROR(BB_ERR_CONNECTION_CLOSED, "WebSocket Close frame already sent.");
+    }
+    else if (ws->state != BB_WS_STATE_OPEN || ws->close_sent)
+    {
+        return BB_ERROR(BB_ERR_CONNECTION_CLOSED, "WebSocket is closing or closed.");
+    }
+
     if (!_ws_opcode_valid(frame->opcode) || frame->fin != 1 ||
         (frame->payload_length && !frame->payload))
         return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid WebSocket frame.");
@@ -1372,6 +1421,12 @@ bb_error_t bb_websocket_queue_frame(bb_websocket_t *ws, const bb_ws_frame_t *fra
         return BB_ERROR(BB_ERR_ALLOC, "Allocation failed.");
     }
 
+    if (frame->opcode == BB_WS_CLOSE)
+    {
+        ws->close_sent = true;
+        _bb_ws_set_state(ws, BB_WS_STATE_CLOSING);
+    }
+
     return BB_SUCCESS();
 }
 
@@ -1457,10 +1512,23 @@ bb_error_t bb_websocket_queue_close(bb_websocket_t *ws, uint16_t code, const cha
     return _bb_websocket_queue_control(ws, BB_WS_CLOSE, payload, length);
 }
 
+/* Common precondition of every application send. */
+static bb_error_t _bb_ws_check_sendable(const bb_websocket_t *ws)
+{
+    if (!ws)
+        return BB_ERROR(BB_ERR_INTERNAL, "Websocket not connected");
+    if (ws->state != BB_WS_STATE_OPEN || ws->close_sent)
+        return BB_ERROR(BB_ERR_CONNECTION_CLOSED, "WebSocket is closing or closed.");
+    if (!ws->async_conn || !ws->async_conn->connection)
+        return BB_ERROR(BB_ERR_INTERNAL, "Websocket not connected");
+    return BB_SUCCESS();
+}
+
 bb_error_t bb_websocket_send_text_n(bb_websocket_t *ws, const void *data, size_t length)
 {
-    if (!ws || !ws->async_conn || !ws->async_conn->connection)
-        return BB_ERROR(BB_ERR_INTERNAL, "Websocket not connected");
+    bb_error_t sendable = _bb_ws_check_sendable(ws);
+    if (BB_FAILED(sendable))
+        return sendable;
     if ((!data && length > 0) || length > BB_WS_MAX_MESSAGE_SIZE)
         return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid or oversized WebSocket text payload.");
 
@@ -1489,9 +1557,11 @@ bb_error_t bb_websocket_send_text(bb_websocket_t *ws, const char *text)
 
 bb_error_t bb_websocket_send_binary(bb_websocket_t *ws, const void *data, size_t length)
 {
-    if (!ws || !ws->async_conn || !ws->async_conn->connection)
+    bb_error_t sendable = _bb_ws_check_sendable(ws);
+
+    if (BB_FAILED(sendable))
     {
-        return BB_ERROR(BB_ERR_INTERNAL, "Websocket not connected");
+        return sendable;
     }
 
     bb_error_t err = bb_websocket_queue_binary(ws, data, length);
@@ -1511,9 +1581,11 @@ bb_error_t bb_websocket_send_binary(bb_websocket_t *ws, const void *data, size_t
 
 static bb_error_t bb_websocket_send_pong(bb_websocket_t *ws, const void *payload, size_t length)
 {
-    if (!ws || !ws->async_conn || !ws->async_conn->connection)
+    bb_error_t sendable = _bb_ws_check_sendable(ws);
+
+    if (BB_FAILED(sendable))
     {
-        return BB_ERROR(BB_ERR_INTERNAL, "Websocket not connected");
+        return sendable;
     }
 
     bb_error_t err = bb_websocket_queue_pong(ws, payload, length);
@@ -1533,9 +1605,11 @@ static bb_error_t bb_websocket_send_pong(bb_websocket_t *ws, const void *payload
 
 bb_error_t bb_websocket_send_ping(bb_websocket_t *ws, const void *payload, size_t length)
 {
-    if (!ws || !ws->async_conn || !ws->async_conn->connection)
+    bb_error_t sendable = _bb_ws_check_sendable(ws);
+
+    if (BB_FAILED(sendable))
     {
-        return BB_ERROR(BB_ERR_INTERNAL, "Websocket not connected");
+        return sendable;
     }
 
     bb_error_t err = bb_websocket_queue_ping(ws, payload, length);
@@ -1555,9 +1629,11 @@ bb_error_t bb_websocket_send_ping(bb_websocket_t *ws, const void *payload, size_
 
 bb_error_t bb_websocket_send_close(bb_websocket_t *ws, uint16_t code, const char *reason)
 {
-    if (!ws || !ws->async_conn || !ws->async_conn->connection)
+    bb_error_t sendable = _bb_ws_check_sendable(ws);
+
+    if (BB_FAILED(sendable))
     {
-        return BB_ERROR(BB_ERR_INTERNAL, "Websocket not connected");
+        return sendable;
     }
 
     bb_error_t err = bb_websocket_queue_close(ws, code, reason);
@@ -1658,6 +1734,13 @@ static bb_error_t _ws_dispatch_data_message(bb_websocket_t *ws, uint8_t opcode,
 
 bb_error_t bb_websocket_process_data_frame(bb_websocket_t *ws, const bb_ws_frame_t *frame)
 {
+    /* Not OPEN: the application no longer receives messages (same rule as the
+     * browser WebSocket API). The frame was validated by the reader; drop it. */
+    if (ws && ws->state != BB_WS_STATE_OPEN)
+    {
+        return BB_SUCCESS();
+    }
+
     if (!ws || !frame || (frame->payload_length && !frame->payload) ||
         frame->payload_length > SIZE_MAX || frame->payload_length > BB_WS_MAX_MESSAGE_SIZE)
         return BB_ERROR(BB_ERR_BAD_REQUEST, "Invalid or oversized WebSocket data frame.");
@@ -1734,6 +1817,8 @@ static bb_read_status_t _websocket_read_step_impl(bb_websocket_t *ws)
                 break;
             }
             case BB_WS_PING:
+                if (ws->state != BB_WS_STATE_OPEN)
+                    break;   /* closing: no more frames from us but the Close */
                 if (BB_FAILED(bb_websocket_send_pong(ws, current->payload, (size_t)current->payload_length)))
                 {
                     bb_ws_frame_destroy(&frame);
@@ -1746,16 +1831,24 @@ static bb_read_status_t _websocket_read_step_impl(bb_websocket_t *ws)
                 break;
             case BB_WS_CLOSE:
             {
-                /* Echo the peer's exact Close payload. In particular, an empty
-                 * Close payload must not be rewritten as status 1000. */
-                bb_ws_frame_t reply = {0};
-                reply.fin = 1;
-                reply.opcode = BB_WS_CLOSE;
-                reply.payload = current->payload;
-                reply.payload_length = current->payload_length;
-                bb_error_t close_err = bb_websocket_queue_frame(ws, &reply);
-                if (!BB_FAILED(close_err) && ws->async_conn && ws->async_conn->connection)
-                    (void)bb_connection_write(ws->async_conn->connection);
+                /* The peer's Close starts (or completes) the closing handshake. */
+                _bb_ws_set_state(ws, BB_WS_STATE_CLOSING);
+
+                /* Echo the peer's exact Close payload -- unless we already
+                 * sent ours, in which case the handshake is complete. In
+                 * particular, an empty Close payload must not be rewritten as
+                 * status 1000. */
+                if (!ws->close_sent)
+                {
+                    bb_ws_frame_t reply = {0};
+                    reply.fin = 1;
+                    reply.opcode = BB_WS_CLOSE;
+                    reply.payload = current->payload;
+                    reply.payload_length = current->payload_length;
+                    bb_error_t close_err = bb_websocket_queue_frame(ws, &reply);
+                    if (!BB_FAILED(close_err) && ws->async_conn && ws->async_conn->connection)
+                        (void)bb_connection_write(ws->async_conn->connection);
+                }
                 if (ws->async_conn)
                     bb_async_connection_close(ws->async_conn);
                 bb_ws_frame_destroy(&frame);

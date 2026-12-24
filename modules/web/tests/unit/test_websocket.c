@@ -476,6 +476,122 @@ void test_parse_multiple_frames(void)
     bb_websocket_destroy(ws);
 }
 
+
+static int g_state_messages = 0;
+
+static bb_error_t state_message_handler(bb_websocket_t *ws, const bb_ws_message_t *message)
+{
+    (void)ws;
+    (void)message;
+    g_state_messages++;
+    return BB_SUCCESS();
+}
+
+void test_websocket_state_reporting(void)
+{
+    printf("\tTesting WebSocket state reporting...\n");
+
+    /* A session without a connection is CLOSED, whatever its flags say. */
+    BB_ASSERT(bb_websocket_get_state(NULL) == BB_WS_STATE_CLOSED);
+
+    bb_runtime_t *runtime = bb_runtime_create();
+    bb_websocket_t *unconnected = bb_websocket_create_on_runtime(runtime);
+    BB_ASSERT(unconnected != NULL);
+    BB_ASSERT(bb_websocket_get_state(unconnected) == BB_WS_STATE_CLOSED);
+    bb_websocket_destroy(unconnected);
+    bb_runtime_destroy(runtime);
+
+    bb_async_connection_t *async_conn = create_test_connection();
+    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_SERVER);
+    BB_ASSERT(ws != NULL);
+    BB_ASSERT(bb_websocket_get_state(ws) == BB_WS_STATE_OPEN);
+
+    /* The connection going away underneath the session is CLOSED. */
+    bb_connection_t *connection = async_conn->connection;
+    async_conn->connection = NULL;
+    BB_ASSERT(bb_websocket_get_state(ws) == BB_WS_STATE_CLOSED);
+    async_conn->connection = connection;
+
+    bb_websocket_destroy(ws);
+}
+
+void test_websocket_close_starts_closing(void)
+{
+    printf("\tTesting a queued Close moves the session to CLOSING (one Close only)...\n");
+
+    bb_async_connection_t *async_conn = create_test_connection();
+    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_SERVER);
+    BB_ASSERT(ws != NULL);
+
+    BB_ASSERT(bb_websocket_queue_close(ws, 1000, "bye").code == BB_OK);
+    BB_ASSERT(bb_websocket_get_state(ws) == BB_WS_STATE_CLOSING);
+
+    /* Exactly one frame is buffered, and it is the Close. */
+    BB_ASSERT(async_conn->connection->write_data != NULL);
+    BB_ASSERT(async_conn->connection->write_data->next == NULL);
+    BB_ASSERT((unsigned char)async_conn->connection->write_data->write_buffer[0] == 0x88);
+
+    /* No new application messages, no control frames, no second Close. */
+    BB_ASSERT(bb_websocket_queue_text(ws, "late").code == BB_ERR_CONNECTION_CLOSED);
+    BB_ASSERT(bb_websocket_queue_binary(ws, "x", 1).code == BB_ERR_CONNECTION_CLOSED);
+    BB_ASSERT(bb_websocket_queue_ping(ws, NULL, 0).code == BB_ERR_CONNECTION_CLOSED);
+    BB_ASSERT(bb_websocket_queue_pong(ws, NULL, 0).code == BB_ERR_CONNECTION_CLOSED);
+    BB_ASSERT(bb_websocket_queue_close(ws, 1001, NULL).code == BB_ERR_CONNECTION_CLOSED);
+    BB_ASSERT(async_conn->connection->write_data->next == NULL);
+
+    /* The public senders report the same error before touching the wire. */
+    BB_ASSERT(bb_websocket_send_text(ws, "late").code == BB_ERR_CONNECTION_CLOSED);
+    BB_ASSERT(bb_websocket_send_binary(ws, "x", 1).code == BB_ERR_CONNECTION_CLOSED);
+    BB_ASSERT(bb_websocket_send_ping(ws, NULL, 0).code == BB_ERR_CONNECTION_CLOSED);
+    BB_ASSERT(bb_websocket_send_close(ws, 1000, NULL).code == BB_ERR_CONNECTION_CLOSED);
+
+    /* The state never moves backwards. */
+    BB_ASSERT(bb_websocket_get_state(ws) == BB_WS_STATE_CLOSING);
+
+    bb_websocket_destroy(ws);
+}
+
+void test_websocket_failed_close_does_not_start_closing(void)
+{
+    printf("\tTesting an invalid Close leaves the session OPEN...\n");
+
+    bb_async_connection_t *async_conn = create_test_connection();
+    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_SERVER);
+    BB_ASSERT(ws != NULL);
+
+    BB_ASSERT(bb_websocket_queue_close(ws, 1005, NULL).code != BB_OK);   /* reserved code */
+    BB_ASSERT(bb_websocket_get_state(ws) == BB_WS_STATE_OPEN);
+    BB_ASSERT(bb_websocket_queue_text(ws, "still fine").code == BB_OK);
+
+    bb_websocket_destroy(ws);
+}
+
+void test_websocket_closing_drops_inbound_messages(void)
+{
+    printf("\tTesting inbound data messages are dropped once closing begins...\n");
+
+    bb_async_connection_t *async_conn = create_test_connection();
+    bb_websocket_t *ws = bb_websocket_create_with_type(async_conn, BB_WEBSOCKET_SERVER);
+    BB_ASSERT(ws != NULL);
+    ws->handler = state_message_handler;
+    g_state_messages = 0;
+
+    bb_ws_frame_t frame = {0};
+    frame.fin = 1;
+    frame.opcode = BB_WS_TEXT;
+    frame.payload = "hi";
+    frame.payload_length = 2;
+
+    BB_ASSERT(bb_websocket_process_data_frame(ws, &frame).code == BB_OK);
+    BB_ASSERT(g_state_messages == 1);
+
+    BB_ASSERT(bb_websocket_queue_close(ws, 1000, NULL).code == BB_OK);
+    BB_ASSERT(bb_websocket_process_data_frame(ws, &frame).code == BB_OK);
+    BB_ASSERT(g_state_messages == 1);   /* dropped, not delivered */
+
+    bb_websocket_destroy(ws);
+}
+
 int main(void)
 {
     printf("Running WebSocket tests...\n");
@@ -507,6 +623,10 @@ int main(void)
     test_fragmented_message_reassembly();
     test_fragmentation_sequence_validation();
     test_fragmented_text_utf8_validation();
+    test_websocket_state_reporting();
+    test_websocket_close_starts_closing();
+    test_websocket_failed_close_does_not_start_closing();
+    test_websocket_closing_drops_inbound_messages();
 
     bb_runtime_destroy(bb_runtime_default());
     printf("All tests passed.\n");

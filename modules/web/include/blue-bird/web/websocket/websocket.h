@@ -14,6 +14,25 @@ extern "C" {
 
 typedef struct bb_websocket bb_websocket_t;
 
+/*
+ * Session lifecycle, in the sense of the WebSocket API readyState.
+ *
+ *   OPEN     data and control frames flow in both directions.
+ *   CLOSING  a Close frame has been sent or received. No new application
+ *            messages are accepted for sending, and inbound data messages
+ *            are no longer delivered, but the connection is still up while
+ *            the closing handshake finishes.
+ *   CLOSED   the connection is gone (or was never established: a client that
+ *            has not completed its handshake reads CLOSED).
+ *
+ * Transitions only move forward: OPEN -> CLOSING -> CLOSED.
+ */
+typedef enum {
+    BB_WS_STATE_OPEN,
+    BB_WS_STATE_CLOSING,
+    BB_WS_STATE_CLOSED
+} bb_ws_state_t;
+
 typedef bb_error_t (*bb_ws_handler_cb)(bb_websocket_t *ws, const bb_ws_message_t *message);
 typedef void (*bb_ws_connect_cb)(bb_websocket_t *ws, bb_error_t err, void *userdata);
 typedef void (*bb_ws_pong_cb)(bb_websocket_t *ws, const void *payload, size_t length, void *userdata);
@@ -36,6 +55,14 @@ void bb_websocket_destroy(bb_websocket_t *ws);
  * the websocket is not connected. */
 bb_error_t bb_websocket_set_tls_config(bb_websocket_t *ws, const bb_tls_client_config_t *config);
 void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb connect_callback, void *userdata);
+
+bb_ws_state_t bb_websocket_get_state(const bb_websocket_t *ws);
+
+/*
+ * Data and ping sends fail with BB_ERR_CONNECTION_CLOSED once the session is
+ * no longer OPEN. A second bb_websocket_send_close() fails the same way: at
+ * most one Close frame is ever sent.
+ */
 
 // Data
 bb_error_t bb_websocket_send_text(bb_websocket_t *ws, const char *text);
