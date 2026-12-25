@@ -18,9 +18,7 @@ void bb_sha1(const void *data, size_t length, unsigned char digest[BB_SHA1_DIGES
 
 /*
  * Streaming SHA-256 context. Callers that need to hash data
- * incrementally (or need to avoid the one-shot bb_sha256()'s internal
- * allocation in a hot loop) can use bb_sha256_init()/_update()/_final()
- * directly.
+ * incrementally can use bb_sha256_init()/_update()/_final() directly.
  */
 typedef struct
 {

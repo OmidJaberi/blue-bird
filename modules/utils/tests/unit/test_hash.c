@@ -1,4 +1,3 @@
-
 #include "blue-bird/utils/hash.h"
 
 #include <blue-bird/error/assert.h>
@@ -251,6 +250,48 @@ void test_hmac_sha256_context_reuse(void)
     }
 }
 
+void test_sha1_all_tail_lengths(void)
+{
+    printf("\tTesting SHA1 lengths 0 to 200...\n");
+
+    char msg[200];
+    unsigned char digests[201 * 20], digest[20];
+    char hex[41];
+
+    memset(msg, 'a', sizeof(msg));
+
+    for (size_t len = 0; len <= sizeof(msg); ++len)
+        bb_sha1(msg, len, digests + len * 20);
+
+    /* One digest over all 201 results keeps the expected value short. */
+    bb_sha1(digests, sizeof(digests), digest);
+    digest_to_hex(digest, hex);
+    BB_ASSERT(strcmp(hex, "f6f332e8f89c35ee3df74d34ef8fda777d9647b9") == 0);
+}
+
+void test_sha1_large_binary(void)
+{
+    printf("\tTesting SHA1 one million bytes and NULL empty input...\n");
+
+    static char msg[1000000];
+    unsigned char digest[20];
+    char hex[41];
+
+    memset(msg, 'a', sizeof(msg));
+    bb_sha1(msg, sizeof(msg), digest);
+    digest_to_hex(digest, hex);
+    BB_ASSERT(strcmp(hex, "34aa973cd4c4daa4f61eeb2bdbad27316534016f") == 0);
+
+    const unsigned char binary[] = {0x00, 0xff, 0x00, 0x80};
+    bb_sha1(binary, sizeof(binary), digest);
+    digest_to_hex(digest, hex);
+    BB_ASSERT(strcmp(hex, "ddcb9cf56a8e44a126f45a73254b6971c137369d") == 0);
+
+    bb_sha1(NULL, 0, digest);
+    digest_to_hex(digest, hex);
+    BB_ASSERT(strcmp(hex, "da39a3ee5e6b4b0d3255bfef95601890afd80709") == 0);
+}
+
 int main(void)
 {
     printf("Running Hash tests...\n");
@@ -276,6 +317,10 @@ int main(void)
     test_hmac_sha256_key_lengths();
 
     test_hmac_sha256_context_reuse();
+
+    test_sha1_all_tail_lengths();
+
+    test_sha1_large_binary();
 
     printf("All tests passed.\n");
 
