@@ -387,40 +387,105 @@ static void test_zero_grace_closes_everything_at_once(void)
     fixture_destroy(&f);
 }
 
+/* A masked client Close frame carrying status `code` (RFC 6455: clients mask). */
+static size_t build_client_close(unsigned char out[8], uint16_t code)
+{
+    const unsigned char key[4] = {0x01, 0x02, 0x03, 0x04};
+    unsigned char payload[2] = {(unsigned char)(code >> 8), (unsigned char)(code & 0xff)};
+
+    out[0] = 0x88;
+    out[1] = 0x80 | 2;
+    memcpy(out + 2, key, 4);
+    out[6] = payload[0] ^ key[0];
+    out[7] = payload[1] ^ key[1];
+    return 8;
+}
+
+static size_t open_websocket_session(fixture_t *f, int fd, stream_t *s)
+{
+    response_t r;
+
+    client_send(fd, WS_UPGRADE_HEAD "\r\n");
+    BB_ASSERT(await_responses(f->runtime, fd, s, 1, false, 2000));
+    BB_ASSERT(stream_response(s, 0, false, &r) && r.status == 101);
+
+    int64_t deadline = bb_time_monotonic_ms() + 2000;
+    while (bb_ws_list_count(f->server->ws_list) != 1 && bb_time_monotonic_ms() < deadline)
+    {
+        bb_runtime_tick(f->runtime);
+    }
+    BB_ASSERT(bb_ws_list_count(f->server->ws_list) == 1);
+
+    return r.total;
+}
+
+static void expect_goodbye_frame(const stream_t *s, size_t after_upgrade)
+{
+    BB_ASSERT(s->len >= after_upgrade + 4);
+
+    const unsigned char *frame = (const unsigned char *)s->data + after_upgrade;
+    BB_ASSERT(frame[0] == 0x88);
+    BB_ASSERT(frame[1] >= 2);
+    BB_ASSERT(((frame[2] << 8) | frame[3]) == 1001);
+}
+
 static void test_websocket_sessions_are_told_goodbye(void)
 {
-    printf("\tTesting WebSocket sessions get a 1001 close frame...\n");
+    printf("\tTesting WebSocket sessions get a 1001 close frame and the handshake completes...\n");
 
     fixture_t f;
     fixture_init(&f, true);
     int fd = raw_client_open(TEST_PORT);
     stream_t s = {0};
-    response_t r;
 
-    client_send(fd, WS_UPGRADE_HEAD "\r\n");
-    BB_ASSERT(await_responses(f.runtime, fd, &s, 1, false, 2000));
-    BB_ASSERT(stream_response(&s, 0, false, &r) && r.status == 101);
-
-    int64_t deadline = bb_time_monotonic_ms() + 2000;
-    while (bb_ws_list_count(f.server->ws_list) != 1 && bb_time_monotonic_ms() < deadline)
-    {
-        bb_runtime_tick(f.runtime);
-    }
-    BB_ASSERT(bb_ws_list_count(f.server->ws_list) == 1);
+    size_t after_upgrade = open_websocket_session(&f, fd, &s);
 
     BB_ASSERT(!BB_FAILED(begin_shutdown(&f, 5000)));
 
-    /* A close frame (FIN + opcode 8) carrying status 1001, then the end. */
-    size_t after_upgrade = r.total;
-    BB_ASSERT(await_close(f.runtime, fd, &s, 2000));
-    BB_ASSERT(s.len >= after_upgrade + 4);
+    /* The server's Close (FIN + opcode 8, status 1001) arrives while the
+     * connection is still up: it is waiting for our answer. */
+    BB_ASSERT(await_bytes(f.runtime, fd, &s, after_upgrade + 4, 2000));
+    expect_goodbye_frame(&s, after_upgrade);
+    BB_ASSERT(!s.eof);
+    BB_ASSERT(bb_ws_list_count(f.server->ws_list) == 1);
 
-    const unsigned char *frame = (const unsigned char *)s.data + after_upgrade;
-    BB_ASSERT(frame[0] == 0x88);
-    BB_ASSERT(frame[1] >= 2);
-    BB_ASSERT(((frame[2] << 8) | frame[3]) == 1001);
+    /* Answer it; the server then closes the connection. */
+    unsigned char reply[8];
+    client_send_bytes(fd, reply, build_client_close(reply, 1001));
+    BB_ASSERT(await_close(f.runtime, fd, &s, 2000));
 
     /* The session is gone, so the shutdown is done without waiting out the grace. */
+    BB_ASSERT(wait_done(&f, 500));
+    BB_ASSERT(bb_ws_list_count(f.server->ws_list) == 0);
+
+    close(fd);
+    fixture_destroy(&f);
+}
+
+static void test_websocket_peer_that_never_answers_is_dropped(void)
+{
+    printf("\tTesting a WebSocket peer that ignores the 1001 is dropped after the close timeout...\n");
+
+    fixture_t f;
+    fixture_init(&f, true);
+    bb_server_set_websocket_close_timeout(f.server, 300);
+
+    int fd = raw_client_open(TEST_PORT);
+    stream_t s = {0};
+
+    size_t after_upgrade = open_websocket_session(&f, fd, &s);
+
+    BB_ASSERT(!BB_FAILED(begin_shutdown(&f, 10000)));
+
+    BB_ASSERT(await_bytes(f.runtime, fd, &s, after_upgrade + 4, 2000));
+    expect_goodbye_frame(&s, after_upgrade);
+
+    /* Still waiting for us well inside the timeout... */
+    BB_ASSERT(!await_close(f.runtime, fd, &s, 100));
+    BB_ASSERT(bb_ws_list_count(f.server->ws_list) == 1);
+
+    /* ...and gone shortly after it, long before the 10 s shutdown grace. */
+    BB_ASSERT(await_close(f.runtime, fd, &s, 2000));
     BB_ASSERT(wait_done(&f, 500));
     BB_ASSERT(bb_ws_list_count(f.server->ws_list) == 0);
 
@@ -616,6 +681,7 @@ int main(void)
     test_grace_period_is_enforced();
     test_zero_grace_closes_everything_at_once();
     test_websocket_sessions_are_told_goodbye();
+    test_websocket_peer_that_never_answers_is_dropped();
     test_destroy_during_shutdown();
     test_callback_may_destroy_the_server();
     test_handler_may_destroy_the_server();

@@ -32,6 +32,16 @@ typedef struct bb_websocket {
     bb_ws_state_t state;
     bool close_sent;   /* our Close frame has been queued: send at most one */
 
+    /* Closing handshake (see websocket.c). The connection is closed once our
+     * Close frame has left the process AND the peer's Close has arrived (or the
+     * session is failing the connection and need not wait for it), or when the
+     * close timeout expires, whichever comes first. */
+    bool close_received;      /* the peer's Close frame has been read */
+    bool close_flushed;       /* our Close frame has been fully written */
+    bool close_fail;          /* failing the connection: do not wait for the peer */
+    uint32_t close_timeout_ms; /* 0 = BB_WS_DEFAULT_CLOSE_TIMEOUT_MS */
+    bb_task_t *close_timer;   /* deadline for the handshake; cleared by its own cleanup */
+
     bb_ws_handler_cb handler; // message_cb
     void *message_userdata;
     bb_ws_pong_cb pong_cb;

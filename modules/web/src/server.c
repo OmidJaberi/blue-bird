@@ -489,6 +489,7 @@ static void _server_after_write(bb_task_t *task, void *userdata)
             */
             data->async_conn = NULL;
             bb_websocket_set_close_callback(data->ws, _server_ws_closed, server);
+            bb_websocket_set_close_timeout(data->ws, server->ws_close_timeout_ms);
 
             if (server->ws_heartbeat_max_missed_pongs > 0)
             {
@@ -1334,6 +1335,14 @@ void bb_server_set_websocket_heartbeat(bb_server_t *server, uint32_t interval_ms
 
     server->ws_heartbeat_interval_ms = interval_ms;
     server->ws_heartbeat_max_missed_pongs = max_missed_pongs;
+}
+
+void bb_server_set_websocket_close_timeout(bb_server_t *server, uint32_t timeout_ms)
+{
+    if (server)
+    {
+        server->ws_close_timeout_ms = timeout_ms;
+    }
 }
 
 void bb_server_set_keepalive(bb_server_t *server, uint32_t idle_timeout_ms, uint32_t max_requests)

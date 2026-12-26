@@ -2,6 +2,7 @@
 #include "websocket/websocket_internal.h"
 
 #include <blue-bird/utils/platform.h>
+#include <blue-bird/utils/time.h>
 #include <blue-bird/error/assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -592,6 +593,194 @@ void test_websocket_closing_drops_inbound_messages(void)
     bb_websocket_destroy(ws);
 }
 
+
+/* --- closing handshake, driven by a real runtime over a socketpair --------- */
+
+typedef struct
+{
+    bb_runtime_t *runtime;
+    bb_async_connection_t *async_conn;
+    bb_websocket_t *ws;
+    bb_socket_t peer;   /* the far end of the connection, held by the test */
+    int closed_calls;
+    bb_ws_state_t state_in_callback;
+} handshake_t;
+
+static void handshake_close_cb(bb_websocket_t *ws, void *userdata)
+{
+    handshake_t *h = userdata;
+    h->closed_calls++;
+    h->state_in_callback = bb_websocket_get_state(ws);
+}
+
+static void handshake_open(handshake_t *h, uint32_t close_timeout_ms)
+{
+    bb_socket_t pair[2];
+    BB_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    BB_ASSERT(bb_socket_set_nonblocking(pair[0]) == 0);   /* the server side, like an accepted socket */
+
+    memset(h, 0, sizeof(*h));
+    h->peer = pair[1];
+    h->runtime = bb_runtime_create();
+    BB_ASSERT(h->runtime != NULL);
+    bb_runtime_set_running(h->runtime);
+
+    h->async_conn = bb_async_connection_create(h->runtime);
+    BB_ASSERT(h->async_conn != NULL);
+    h->async_conn->connection = bb_connection_create(pair[0]);
+    BB_ASSERT(h->async_conn->connection != NULL);
+
+    h->ws = bb_websocket_create_with_type(h->async_conn, BB_WEBSOCKET_SERVER);
+    BB_ASSERT(h->ws != NULL);
+    bb_websocket_set_close_callback(h->ws, handshake_close_cb, h);
+    bb_websocket_set_close_timeout(h->ws, close_timeout_ms);
+    BB_ASSERT(!BB_FAILED(bb_websocket_create_read_task(h->ws)));
+}
+
+/* Ticks the runtime until `*counter` reaches `want` or `ms` pass. */
+static bool handshake_wait(handshake_t *h, const int *counter, int want, int ms)
+{
+    int64_t deadline = bb_time_monotonic_ms() + ms;
+
+    while (*counter < want && bb_time_monotonic_ms() < deadline)
+    {
+        bb_runtime_tick(h->runtime);
+    }
+    return *counter >= want;
+}
+
+static void handshake_finish(handshake_t *h)
+{
+    bb_websocket_destroy(h->ws);
+    bb_runtime_destroy(h->runtime);
+    bb_socket_close(h->peer);
+}
+
+static void handshake_send_masked_close(handshake_t *h, uint16_t code)
+{
+    const unsigned char key[4] = {0x01, 0x02, 0x03, 0x04};
+    unsigned char f[8] = {0x88, 0x80 | 2, key[0], key[1], key[2], key[3],
+                          (unsigned char)((code >> 8) ^ key[0]), (unsigned char)((code & 0xff) ^ key[1])};
+    BB_ASSERT(send(h->peer, (const char *)f, sizeof(f), 0) == (int)sizeof(f));
+}
+
+void test_websocket_local_close_completes_when_peer_answers(void)
+{
+    printf("\tTesting a local Close completes the handshake when the peer answers...\n");
+
+    handshake_t h;
+    handshake_open(&h, 5000);
+
+    BB_ASSERT(!BB_FAILED(bb_websocket_send_close(h.ws, 1000, "bye")));
+    BB_ASSERT(bb_websocket_get_state(h.ws) == BB_WS_STATE_CLOSING);
+
+    /* Our Close reached the peer, and we are still waiting for its answer. */
+    unsigned char in[16];
+    int n = (int)recv(h.peer, (char *)in, sizeof(in), 0);
+    BB_ASSERT(n == 2 + 2 + 3);
+    BB_ASSERT(in[0] == 0x88 && in[1] == 5 && in[2] == 0x03 && in[3] == 0xE8);
+    BB_ASSERT(!handshake_wait(&h, &h.closed_calls, 1, 100));
+    BB_ASSERT(bb_websocket_get_state(h.ws) == BB_WS_STATE_CLOSING);
+
+    /* The peer's Close completes it, long before the 5 s deadline. */
+    int64_t start = bb_time_monotonic_ms();
+    handshake_send_masked_close(&h, 1000);
+    BB_ASSERT(handshake_wait(&h, &h.closed_calls, 1, 2000));
+    BB_ASSERT(bb_time_monotonic_ms() - start < 1000);
+    BB_ASSERT(h.closed_calls == 1);
+    BB_ASSERT(h.state_in_callback == BB_WS_STATE_CLOSED);
+    BB_ASSERT(bb_websocket_get_state(h.ws) == BB_WS_STATE_CLOSED);
+
+    /* The server (us) closed the connection: the peer sees EOF, nothing more. */
+    BB_ASSERT(recv(h.peer, (char *)in, sizeof(in), 0) == 0);
+
+    handshake_finish(&h);
+}
+
+void test_websocket_silent_peer_is_dropped_at_the_deadline(void)
+{
+    printf("\tTesting a silent peer is dropped when the close timeout expires...\n");
+
+    handshake_t h;
+    handshake_open(&h, 80);
+
+    int64_t start = bb_time_monotonic_ms();
+    BB_ASSERT(!BB_FAILED(bb_websocket_send_close(h.ws, 1001, NULL)));
+    BB_ASSERT(bb_websocket_get_state(h.ws) == BB_WS_STATE_CLOSING);
+
+    BB_ASSERT(handshake_wait(&h, &h.closed_calls, 1, 3000));
+    int64_t waited = bb_time_monotonic_ms() - start;
+    BB_ASSERT(waited >= 60);     /* it did wait for the peer... */
+    BB_ASSERT(waited < 1500);    /* ...but only until the deadline */
+    BB_ASSERT(h.closed_calls == 1);
+    BB_ASSERT(h.state_in_callback == BB_WS_STATE_CLOSED);
+
+    handshake_finish(&h);
+}
+
+void test_websocket_peer_close_is_echoed_then_connection_closes(void)
+{
+    printf("\tTesting a peer Close is echoed once and the connection is then closed...\n");
+
+    handshake_t h;
+    handshake_open(&h, 5000);
+
+    handshake_send_masked_close(&h, 1001);
+    BB_ASSERT(handshake_wait(&h, &h.closed_calls, 1, 2000));
+    BB_ASSERT(h.closed_calls == 1);
+
+    unsigned char in[16];
+    int n = (int)recv(h.peer, (char *)in, sizeof(in), 0);
+    BB_ASSERT(n == 4);                                   /* exactly one echoed Close... */
+    BB_ASSERT(in[0] == 0x88 && in[1] == 2 && in[2] == 0x03 && in[3] == 0xE9);
+    BB_ASSERT(recv(h.peer, (char *)in, sizeof(in), 0) == 0);   /* ...then EOF */
+
+    handshake_finish(&h);
+}
+
+void test_websocket_destroy_while_closing_cancels_the_deadline(void)
+{
+    printf("\tTesting destroying a session mid-handshake leaves no timer behind...\n");
+
+    handshake_t h;
+    handshake_open(&h, 30);
+
+    BB_ASSERT(!BB_FAILED(bb_websocket_send_close(h.ws, 1000, NULL)));
+    BB_ASSERT(bb_websocket_get_state(h.ws) == BB_WS_STATE_CLOSING);
+
+    bb_websocket_destroy(h.ws);
+    h.ws = NULL;
+
+    /* Let the would-be deadline pass; a timer that outlived the session would
+     * touch freed memory (ASan). */
+    int64_t until = bb_time_monotonic_ms() + 120;
+    while (bb_time_monotonic_ms() < until)
+    {
+        bb_runtime_tick(h.runtime);
+    }
+
+    bb_runtime_destroy(h.runtime);
+    bb_socket_close(h.peer);
+}
+
+void test_websocket_runtime_shutdown_while_closing(void)
+{
+    printf("\tTesting the runtime shutting down mid-handshake does not leave a dangling timer...\n");
+
+    handshake_t h;
+    handshake_open(&h, 5000);
+
+    BB_ASSERT(!BB_FAILED(bb_websocket_send_close(h.ws, 1000, NULL)));
+
+    /* Tasks end with SHUTDOWN; the session's pointer to its timer is cleared by
+     * the timer's own cleanup, so destroying the session afterwards is safe. */
+    bb_runtime_destroy(h.runtime);
+    BB_ASSERT(h.ws->close_timer == NULL);
+
+    bb_websocket_destroy(h.ws);
+    bb_socket_close(h.peer);
+}
+
 int main(void)
 {
     printf("Running WebSocket tests...\n");
@@ -627,6 +816,11 @@ int main(void)
     test_websocket_close_starts_closing();
     test_websocket_failed_close_does_not_start_closing();
     test_websocket_closing_drops_inbound_messages();
+    test_websocket_local_close_completes_when_peer_answers();
+    test_websocket_silent_peer_is_dropped_at_the_deadline();
+    test_websocket_peer_close_is_echoed_then_connection_closes();
+    test_websocket_destroy_while_closing_cancels_the_deadline();
+    test_websocket_runtime_shutdown_while_closing();
 
     bb_runtime_destroy(bb_runtime_default());
     printf("All tests passed.\n");

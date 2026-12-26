@@ -200,7 +200,7 @@ bb_websocket_set_pong_callback(
 
 # Closing a Connection
 
-Connections may be closed gracefully.
+Connections are closed with the WebSocket closing handshake.
 
 ```c
 bb_websocket_close(ws);
@@ -211,6 +211,51 @@ or with an explicit status code and reason.
 ```c
 bb_websocket_send_close(ws, 1000, "Normal Closure");
 ```
+
+`send_close` queues the Close frame and returns; the event loop delivers it, even
+when the socket is full and the Close has to wait behind earlier messages. The
+connection is closed once the peer has answered with its own Close frame, or when the
+close timeout expires, whichever comes first. The close callback runs when the
+connection is gone.
+
+When the peer closes first, the library echoes its Close frame and then closes the
+connection, again once the echo has been written.
+
+Protocol violations are the exception: the session sends the matching Close (1002,
+1007, ...) and drops the connection as soon as it has been written, without waiting
+for an answer.
+
+## Session state
+
+```c
+bb_ws_state_t state = bb_websocket_get_state(ws);
+```
+
+| State | Meaning |
+|-------|---------|
+| `BB_WS_STATE_OPEN` | Messages flow in both directions. |
+| `BB_WS_STATE_CLOSING` | A Close frame has been sent or received; the handshake is in progress. |
+| `BB_WS_STATE_CLOSED` | The connection is gone, or was never established (a client that has not finished its handshake reads `CLOSED`). |
+
+State only moves forward. Once a session is no longer `OPEN`:
+
+- `send_text`, `send_binary`, `send_ping` and a second `send_close` fail with `BB_ERR_CONNECTION_CLOSED`. At most one Close frame is ever sent.
+- Incoming data messages are discarded instead of being passed to the message callback (as in the browser WebSocket API), and Pings are no longer answered.
+
+## Close timeout
+
+A peer that never answers must not hold the connection open, so the handshake has a
+deadline (5 seconds by default) that covers flushing our Close frame and, when we
+started the close, waiting for the peer's.
+
+```c
+bb_websocket_set_close_timeout(ws, 2000);        // one session
+bb_server_set_websocket_close_timeout(server, 2000); // sessions opened by a server afterwards
+```
+
+`bb_server_shutdown()` sends every session a Close (1001) and waits for the answers,
+so a shutdown with live WebSocket sessions finishes as soon as the peers have replied,
+or when the close timeout or the shutdown grace period runs out, whichever is first.
 
 ---
 

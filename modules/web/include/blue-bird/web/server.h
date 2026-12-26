@@ -21,6 +21,9 @@ bb_server_t *bb_server_create_tls_on_runtime(bb_runtime_t *runtime, int port, co
 void bb_server_add_route(bb_server_t *server, const char *method, const char *path, bb_http_handler_cb handler);
 void bb_server_add_websocket(bb_server_t *server, const char *path, bb_ws_handler_cb handler);
 void bb_server_set_websocket_heartbeat(bb_server_t *server, uint32_t interval_ms, uint32_t max_missed_pongs); // max_missed_pongs == 0 -> disable
+// How long a WebSocket closing handshake (including the 1001 sent on shutdown) may take before
+// the connection is dropped anyway; applies to sessions opened afterwards. 0 -> default (5 s).
+void bb_server_set_websocket_close_timeout(bb_server_t *server, uint32_t timeout_ms);
 /*
  * Persistent (keep-alive) connections. By default the server keeps an HTTP
  * connection open after a response so the client can send its next request on

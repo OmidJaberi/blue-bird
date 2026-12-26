@@ -47,6 +47,7 @@ struct bb_server {
 
     uint32_t ws_heartbeat_interval_ms;
     uint32_t ws_heartbeat_max_missed_pongs;
+    uint32_t ws_close_timeout_ms;
 
     uint32_t keepalive_idle_timeout_ms; // 0 = keep-alive disabled
     uint32_t keepalive_max_requests;    // per connection; 0 = unlimited

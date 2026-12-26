@@ -48,6 +48,11 @@ static inline void client_send(int fd, const char *data)
     BB_ASSERT(send(fd, data, len, 0) == (ssize_t)len);
 }
 
+static inline void client_send_bytes(int fd, const void *data, size_t len)
+{
+    BB_ASSERT(send(fd, data, len, 0) == (ssize_t)len);
+}
+
 typedef struct
 {
     char data[16384];
@@ -212,6 +217,28 @@ static inline bool await_responses(bb_runtime_t *runtime, int fd, stream_t *s, s
             return false;
         }
     }
+}
+
+/* Drives the server until `min_len` bytes have arrived; false on EOF or timeout. */
+static inline bool await_bytes(bb_runtime_t *runtime, int fd, stream_t *s, size_t min_len, int timeout_ms)
+{
+    int64_t deadline = bb_time_monotonic_ms() + timeout_ms;
+
+    while (s->len < min_len)
+    {
+        bb_runtime_tick(runtime);
+        stream_poll(s, fd);
+
+        if (s->len >= min_len)
+        {
+            return true;
+        }
+        if (s->eof || bb_time_monotonic_ms() > deadline)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Drives the server for `ms`; true if the peer closed in that time. */

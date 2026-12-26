@@ -485,6 +485,12 @@ static void _bb_websocket_handle_disconnect(void *userdata)
 
     _bb_ws_set_state(ws, BB_WS_STATE_CLOSED);
 
+    /* The handshake is over (completed, timed out or the peer vanished). */
+    if (ws->close_timer)
+    {
+        bb_runtime_cancel_task(ws->runtime, ws->close_timer);   /* cleanup clears the pointer */
+    }
+
     /* EOF can arrive before the HTTP Upgrade response. In that state the
      * caller is still waiting for connect_cb, not close_cb. Consume the
      * pending operation here because async_connection reports EOF through
@@ -596,6 +602,9 @@ void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb 
     ws->async_conn = async_conn;
     ws->state = BB_WS_STATE_OPEN;     /* a new connection starts a new lifecycle */
     ws->close_sent = false;
+    ws->close_received = false;
+    ws->close_flushed = false;
+    ws->close_fail = false;
 
     bb_async_connection_set_disconnect_callback(async_conn, _bb_websocket_handle_disconnect, ws);
 
@@ -966,6 +975,11 @@ void bb_websocket_destroy(bb_websocket_t *ws)
 
     ws->destroy_pending = true;
     _bb_ws_set_state(ws, BB_WS_STATE_CLOSED);
+
+    if (ws->close_timer)
+    {
+        bb_runtime_cancel_task(ws->runtime, ws->close_timer);   /* cleanup clears the pointer */
+    }
 
     if (ws->heartbeat_task)
     {
@@ -1512,6 +1526,148 @@ bb_error_t bb_websocket_queue_close(bb_websocket_t *ws, uint16_t code, const cha
     return _bb_websocket_queue_control(ws, BB_WS_CLOSE, payload, length);
 }
 
+#define BB_WS_DEFAULT_CLOSE_TIMEOUT_MS 5000u
+
+static void _websocket_after_write(bb_task_t *task, void *userdata);
+static void _websocket_write_error(bb_task_t *task, void *userdata);
+
+/*
+ * Closing handshake.
+ *
+ *   local close     queue our Close -> flush it -> wait for the peer's Close
+ *                   -> close the connection
+ *   peer's Close    queue the echo  -> flush it -> close the connection
+ *   failing         queue our Close -> flush it -> close the connection
+ *
+ * "Flush" goes through the connection's normal write machinery: one write
+ * attempt now and, if the socket is full, a write watcher that finishes the job
+ * when it becomes writable (TLS readiness flips included). A deadline bounds the
+ * whole thing so a stalled or silent peer cannot hold the connection open.
+ */
+
+/* Owner pointer hygiene: the timer's cleanup is the only place that clears it,
+ * so it is never left dangling by completion, cancellation or runtime shutdown. */
+static void _bb_ws_close_timer_cleanup(bb_task_t *task, void *userdata, bb_task_result_t result)
+{
+    (void)task;
+    (void)result;
+    bb_websocket_t *ws = userdata;
+    ws->close_timer = NULL;
+}
+
+static void _bb_ws_close_timeout(bb_task_t *task, void *userdata)
+{
+    (void)task;
+    bb_websocket_t *ws = userdata;
+
+    if (!ws || ws->destroy_pending || !ws->async_conn)
+    {
+        return;
+    }
+
+    /* Deadline passed: drop the connection. The disconnect handler runs the
+     * close callback and may destroy the session; nothing touches it after. */
+    bb_async_connection_close(ws->async_conn);
+}
+
+void bb_websocket_set_close_timeout(bb_websocket_t *ws, uint32_t timeout_ms)
+{
+    if (ws)
+    {
+        ws->close_timeout_ms = timeout_ms;
+    }
+}
+
+/* If no deadline can be armed the handshake must not wait for the peer. */
+static void _bb_ws_arm_close_timer(bb_websocket_t *ws)
+{
+    if (ws->close_timer)
+    {
+        return;
+    }
+
+    if (ws->runtime && !ws->destroy_pending)
+    {
+        uint32_t timeout_ms = ws->close_timeout_ms ? ws->close_timeout_ms : BB_WS_DEFAULT_CLOSE_TIMEOUT_MS;
+
+        ws->close_timer = bb_runtime_set_timeout_ex(ws->runtime, timeout_ms, &(bb_task_config_t) {
+            .run = _bb_ws_close_timeout,
+            .cleanup = _bb_ws_close_timer_cleanup,
+            .userdata = ws
+        });
+    }
+
+    if (!ws->close_timer)
+    {
+        ws->close_fail = true;
+    }
+}
+
+/* Closes the connection once the handshake is complete from our side. The
+ * session may be gone when this returns. */
+static void _bb_ws_maybe_finish_close(bb_websocket_t *ws)
+{
+    if (!ws->close_sent || !ws->close_flushed)
+    {
+        return;
+    }
+
+    if (!ws->close_received && !ws->close_fail)
+    {
+        return; /* still waiting for the peer's Close, until the deadline */
+    }
+
+    if (ws->async_conn)
+    {
+        bb_async_connection_close(ws->async_conn);
+    }
+}
+
+/* Called whenever the output buffer has been fully written. */
+static void _bb_ws_note_write_complete(bb_websocket_t *ws)
+{
+    if (ws->close_sent && !ws->close_flushed &&
+        ws->async_conn && ws->async_conn->connection && !ws->async_conn->connection->write_data)
+    {
+        ws->close_flushed = true;
+    }
+
+    _bb_ws_maybe_finish_close(ws);
+}
+
+/*
+ * One write attempt; whatever does not fit is left to a write watcher, so a
+ * send never depends on a later read event to get its data out. The session may
+ * be gone when this returns (a completed close ends the connection).
+ */
+static bb_error_t _bb_ws_flush(bb_websocket_t *ws)
+{
+    bb_connection_t *conn = ws->async_conn ? ws->async_conn->connection : NULL;
+
+    if (!conn)
+    {
+        return BB_ERROR(BB_ERR_INTERNAL, "Websocket not connected");
+    }
+
+    if (BB_FAILED(bb_connection_write(conn)))
+    {
+        return BB_ERROR(BB_ERR_IO, "Write failed");
+    }
+
+    if (!conn->write_data)
+    {
+        _bb_ws_note_write_complete(ws);
+        return BB_SUCCESS();
+    }
+
+    if (BB_FAILED(bb_async_connection_create_write_task(ws->async_conn, _websocket_after_write, _websocket_write_error, ws)))
+    {
+        return BB_ERROR(BB_ERR_INTERNAL, "Couldn't schedule write task.");
+    }
+
+    return BB_SUCCESS();
+}
+
 /* Common precondition of every application send. */
 static bb_error_t _bb_ws_check_sendable(const bb_websocket_t *ws)
 {
@@ -1542,10 +1698,7 @@ bb_error_t bb_websocket_send_text_n(bb_websocket_t *ws, const void *data, size_t
     if (BB_FAILED(err))
         return err;
 
-    if (BB_FAILED(bb_connection_write(ws->async_conn->connection)))
-        return BB_ERROR(BB_ERR_IO, "Write failed");
-
-    return BB_SUCCESS();
+    return _bb_ws_flush(ws);
 }
 
 bb_error_t bb_websocket_send_text(bb_websocket_t *ws, const char *text)
@@ -1571,12 +1724,7 @@ bb_error_t bb_websocket_send_binary(bb_websocket_t *ws, const void *data, size_t
         return err;
     }
 
-    if (BB_FAILED(bb_connection_write(ws->async_conn->connection)))
-    {
-        return BB_ERROR(BB_ERR_IO, "Write failed");
-    }
-
-    return BB_SUCCESS();
+    return _bb_ws_flush(ws);
 }
 
 static bb_error_t bb_websocket_send_pong(bb_websocket_t *ws, const void *payload, size_t length)
@@ -1595,12 +1743,7 @@ static bb_error_t bb_websocket_send_pong(bb_websocket_t *ws, const void *payload
         return err;
     }
 
-    if (BB_FAILED(bb_connection_write(ws->async_conn->connection)))
-    {
-        return BB_ERROR(BB_ERR_IO, "Write failed");
-    }
-
-    return BB_SUCCESS();
+    return _bb_ws_flush(ws);
 }
 
 bb_error_t bb_websocket_send_ping(bb_websocket_t *ws, const void *payload, size_t length)
@@ -1619,15 +1762,15 @@ bb_error_t bb_websocket_send_ping(bb_websocket_t *ws, const void *payload, size_
         return err;
     }
 
-    if (BB_FAILED(bb_connection_write(ws->async_conn->connection)))
-    {
-        return BB_ERROR(BB_ERR_IO, "Write failed");
-    }
-
-    return BB_SUCCESS();
+    return _bb_ws_flush(ws);
 }
 
-bb_error_t bb_websocket_send_close(bb_websocket_t *ws, uint16_t code, const char *reason)
+/*
+ * Starts the closing handshake. `fail_connection` is for protocol failures
+ * (RFC 6455 7.1.7): send the Close, then drop the connection without waiting
+ * for the peer to answer.
+ */
+static bb_error_t _bb_ws_start_close(bb_websocket_t *ws, uint16_t code, const char *reason, bool fail_connection)
 {
     bb_error_t sendable = _bb_ws_check_sendable(ws);
 
@@ -1643,14 +1786,38 @@ bb_error_t bb_websocket_send_close(bb_websocket_t *ws, uint16_t code, const char
         return err;
     }
 
-    if (BB_FAILED(bb_connection_write(ws->async_conn->connection)))
+    ws->close_fail = fail_connection;
+    _bb_ws_arm_close_timer(ws);
+
+    err = _bb_ws_flush(ws);
+
+    if (BB_FAILED(err) && ws->async_conn)
     {
-        return BB_ERROR(BB_ERR_IO, "Write failed");
+        /* The transport is unusable; there is nothing left to hand-shake with. */
+        bb_async_connection_close(ws->async_conn);
     }
 
-    bb_async_connection_close(ws->async_conn);
+    return err;
+}
 
-    return BB_SUCCESS();
+/*
+ * Queues the Close frame and returns; delivery and the rest of the handshake
+ * happen in the event loop. The session is CLOSING from here on.
+ */
+bb_error_t bb_websocket_send_close(bb_websocket_t *ws, uint16_t code, const char *reason)
+{
+    if (!ws)
+    {
+        return BB_ERROR(BB_ERR_INTERNAL, "Websocket not connected");
+    }
+
+    /* A completed close tears the connection down and its callback may
+     * destroy the session while we are still on the stack. */
+    _bb_ws_guard_enter(ws);
+    bb_error_t err = _bb_ws_start_close(ws, code, reason, false);
+    _bb_ws_guard_leave(ws);
+
+    return err;
 }
 
 static void _websocket_after_write(bb_task_t *task, void *userdata)
@@ -1661,7 +1828,11 @@ static void _websocket_after_write(bb_task_t *task, void *userdata)
     if (BB_FAILED(err))
     {
         bb_async_connection_close(ws->async_conn);
+        return;
     }
+
+    /* A buffered Close frame may just have gone out. */
+    _bb_ws_note_write_complete(ws);
 }
 
 static void _websocket_write_error(bb_task_t *task, void *userdata)
@@ -1684,7 +1855,9 @@ static void _websocket_read_error(bb_error_t err, void *userdata)
     if (err.code == BB_ERR_BAD_REQUEST)
     {
         uint16_t code = (err.msg && strstr(err.msg, "UTF-8") != NULL) ? 1007 : 1002;
-        (void)bb_websocket_send_close(ws, code, NULL);
+        _bb_ws_guard_enter(ws);
+        (void)_bb_ws_start_close(ws, code, NULL, true);
+        _bb_ws_guard_leave(ws);
         return;
     }
     bb_async_connection_close(ws->async_conn);
@@ -1831,26 +2004,42 @@ static bb_read_status_t _websocket_read_step_impl(bb_websocket_t *ws)
                 break;
             case BB_WS_CLOSE:
             {
+                if (ws->close_received)
+                    break;   /* a repeated Close changes nothing */
+
                 /* The peer's Close starts (or completes) the closing handshake. */
+                ws->close_received = true;
                 _bb_ws_set_state(ws, BB_WS_STATE_CLOSING);
 
-                /* Echo the peer's exact Close payload -- unless we already
-                 * sent ours, in which case the handshake is complete. In
-                 * particular, an empty Close payload must not be rewritten as
-                 * status 1000. */
                 if (!ws->close_sent)
                 {
+                    /* Echo the peer's exact Close payload. In particular, an
+                     * empty Close payload must not be rewritten as status
+                     * 1000. The connection closes once the echo is out. */
                     bb_ws_frame_t reply = {0};
                     reply.fin = 1;
                     reply.opcode = BB_WS_CLOSE;
                     reply.payload = current->payload;
                     reply.payload_length = current->payload_length;
-                    bb_error_t close_err = bb_websocket_queue_frame(ws, &reply);
-                    if (!BB_FAILED(close_err) && ws->async_conn && ws->async_conn->connection)
-                        (void)bb_connection_write(ws->async_conn->connection);
+
+                    if (BB_FAILED(bb_websocket_queue_frame(ws, &reply)))
+                    {
+                        if (ws->async_conn)
+                            bb_async_connection_close(ws->async_conn);
+                    }
+                    else
+                    {
+                        _bb_ws_arm_close_timer(ws);
+                        if (BB_FAILED(_bb_ws_flush(ws)) && ws->async_conn)
+                            bb_async_connection_close(ws->async_conn);
+                    }
                 }
-                if (ws->async_conn)
-                    bb_async_connection_close(ws->async_conn);
+                else
+                {
+                    /* We started the close and this is the peer's answer. */
+                    _bb_ws_maybe_finish_close(ws);
+                }
+
                 bb_ws_frame_destroy(&frame);
                 return (bb_read_status_t){ BB_READ_DONE, BB_SUCCESS() };
             }

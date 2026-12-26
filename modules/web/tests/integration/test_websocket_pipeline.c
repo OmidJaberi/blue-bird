@@ -49,6 +49,48 @@ static bb_error_t close_on_message_handler(bb_websocket_t *ws, const bb_ws_messa
     return bb_websocket_close(ws);
 }
 
+enum { FLOOD_FRAMES = 250, FLOOD_LEN = 60000 };   /* 15 MB: more than loopback buffers can absorb */
+
+static bb_error_t flood_and_close(bb_websocket_t *ws)
+{
+    static uint8_t chunk[FLOOD_LEN];
+
+    for (uint32_t i = 0; i < FLOOD_FRAMES; i++)
+    {
+        for (size_t k = 0; k < FLOOD_LEN; k++)
+            chunk[k] = (k < 4) ? (uint8_t)(i >> (8 * (3 - k))) : (uint8_t)((k * 31 + i) & 0xff);
+
+        bb_error_t e = bb_websocket_send_binary(ws, chunk, FLOOD_LEN);
+        if (BB_FAILED(e))
+            return e;
+    }
+
+    return bb_websocket_send_close(ws, 1000, "flushed");
+}
+
+/* Sends a large backlog (more than the socket buffers hold) and then closes:
+ * the Close frame has to wait behind all of it and still be delivered. */
+static bb_error_t flood_then_close_handler(bb_websocket_t *ws, const bb_ws_message_t *msg)
+{
+    (void)msg;
+    return flood_and_close(ws);
+}
+
+static void flood_timer(bb_task_t *task, void *userdata)
+{
+    (void)task;
+    (void)flood_and_close((bb_websocket_t *)userdata);
+}
+
+/* Same, but pushed from a timer: no read event of this session is running, and
+ * none will follow, so only the write watcher can get the backlog out. */
+static bb_error_t flood_later_handler(bb_websocket_t *ws, const bb_ws_message_t *msg)
+{
+    (void)msg;
+    BB_ASSERT(bb_runtime_set_timeout(server_runtime, 50, flood_timer, ws) != NULL);
+    return BB_SUCCESS();
+}
+
 static void *server_thread(void *arg)
 {
     (void)arg;
@@ -59,6 +101,8 @@ static void *server_thread(void *arg)
 
     bb_server_add_websocket(server, "/echo", echo_handler);
     bb_server_add_websocket(server, "/close-on-message", close_on_message_handler);
+    bb_server_add_websocket(server, "/flood-close", flood_then_close_handler);
+    bb_server_add_websocket(server, "/flood-close-later", flood_later_handler);
 
     bb_server_start(server);
 
@@ -682,8 +726,9 @@ static void _close_connect_cb(bb_websocket_t *ws, bb_error_t err, void *userdata
     e = bb_websocket_send_close(ws, 1000, "normal");
     BB_ASSERT(!BB_FAILED(e));
 
-    /* Closing has begun: no new messages and no second Close. */
-    BB_ASSERT(bb_websocket_get_state(ws) != BB_WS_STATE_OPEN);
+    /* Closing has begun -- and stays in progress until the peer answers: the
+     * connection is still up, but no new messages and no second Close. */
+    BB_ASSERT(bb_websocket_get_state(ws) == BB_WS_STATE_CLOSING);
     BB_ASSERT(bb_websocket_send_text(ws, "after-close").code == BB_ERR_CONNECTION_CLOSED);
     BB_ASSERT(bb_websocket_send_binary(ws, "x", 1).code == BB_ERR_CONNECTION_CLOSED);
     BB_ASSERT(bb_websocket_send_ping(ws, NULL, 0).code == BB_ERR_CONNECTION_CLOSED);
@@ -1739,6 +1784,83 @@ static void *raw_ws_writer_thread(void *arg)
     return NULL;
 }
 
+static bool raw_ws_peer_closed(bb_socket_t fd);
+
+static void close_behind_backlog(const char *path)
+{
+    bb_socket_t fd = raw_ws_open(path);
+
+    /* A small receive window makes the backlog build up on the server side. */
+    int rcvbuf = 32 * 1024;
+    BB_ASSERT(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf)) == 0);
+
+    static const uint8_t mask[4] = {0x11, 0x22, 0x33, 0x44};
+    uint8_t trigger[16];
+    size_t n = 0;
+    trigger[n++] = 0x81;
+    trigger[n++] = 0x80 | 1;
+    memcpy(trigger + n, mask, 4);
+    n += 4;
+    trigger[n++] = 'x' ^ mask[0];
+    raw_ws_send_all(fd, trigger, n);
+
+    /* The server's socket buffers fill up; nobody reads for a while. Nothing
+     * may depend on another event from this client to get the data out. */
+    bb_usleep(400000);
+
+    uint8_t *payload = malloc(FLOOD_LEN);
+    BB_ASSERT(payload != NULL);
+
+    for (uint32_t i = 0; i < FLOOD_FRAMES; i++)
+    {
+        uint8_t first = 0;
+        size_t len = 0;
+        BB_ASSERT(raw_ws_read_frame(fd, &first, payload, FLOOD_LEN, &len));
+        BB_ASSERT(first == 0x82 && len == FLOOD_LEN);
+
+        uint32_t idx = ((uint32_t)payload[0] << 24) | ((uint32_t)payload[1] << 16) |
+                       ((uint32_t)payload[2] << 8) | payload[3];
+        BB_ASSERT(idx == i);
+        for (size_t k = 4; k < FLOOD_LEN; k++)
+            BB_ASSERT(payload[k] == (uint8_t)((k * 31 + i) & 0xff));
+    }
+
+    /* After every data frame, the Close: status 1000 + the reason. */
+    uint8_t first = 0;
+    size_t len = 0;
+    BB_ASSERT(raw_ws_read_frame(fd, &first, payload, FLOOD_LEN, &len));
+    BB_ASSERT(first == 0x88);
+    BB_ASSERT(len == 2 + strlen("flushed"));
+    BB_ASSERT(payload[0] == 0x03 && payload[1] == 0xE8);
+    BB_ASSERT(memcmp(payload + 2, "flushed", 7) == 0);
+
+    /* The server is waiting for our answer, so the connection is still up. */
+    {
+        uint8_t probe;
+        ssize_t r = recv(fd, (char *)&probe, 1, MSG_PEEK);
+        BB_ASSERT(r < 0);   /* nothing to read, not EOF (our receive timeout expired) */
+    }
+
+    uint8_t reply[8] = {0x88, 0x80 | 2, mask[0], mask[1], mask[2], mask[3], 0x03 ^ mask[0], 0xE8 ^ mask[1]};
+    raw_ws_send_all(fd, reply, sizeof(reply));
+
+    /* Handshake complete: the server closes. */
+    BB_ASSERT(raw_ws_peer_closed(fd));
+
+    free(payload);
+    bb_socket_close(fd);
+    check_server();
+}
+
+static void websocket_close_behind_backlog_test(void)
+{
+    printf("\tTesting a Close queued behind a backlog is delivered after it and the handshake completes...\n");
+    close_behind_backlog("/flood-close");
+
+    printf("\tTesting a backlog pushed from a timer drains without any further client traffic...\n");
+    close_behind_backlog("/flood-close-later");
+}
+
 static void websocket_slow_reader_test(void)
 {
     printf("\tTesting WebSocket slow reader does not lose data or stall other sessions...\n");
@@ -2256,6 +2378,7 @@ int main(void)
     websocket_handshake_variants_test();
     websocket_large_frame_and_churn_test();
     websocket_slow_reader_test();
+    websocket_close_behind_backlog_test();
     websocket_strict_rfc_conformance_test();
 
     /* Last: stops the server while sessions are still open. */

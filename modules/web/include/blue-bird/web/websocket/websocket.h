@@ -59,6 +59,13 @@ void bb_websocket_connect(bb_websocket_t *ws, const char *url, bb_ws_connect_cb 
 bb_ws_state_t bb_websocket_get_state(const bb_websocket_t *ws);
 
 /*
+ * How long a closing handshake may take before the connection is dropped
+ * anyway: the time to flush our Close frame plus, when we started the close,
+ * the time for the peer to answer with its own. 0 restores the default (5 s).
+ */
+void bb_websocket_set_close_timeout(bb_websocket_t *ws, uint32_t timeout_ms);
+
+/*
  * Data and ping sends fail with BB_ERR_CONNECTION_CLOSED once the session is
  * no longer OPEN. A second bb_websocket_send_close() fails the same way: at
  * most one Close frame is ever sent.
@@ -72,6 +79,14 @@ bb_error_t bb_websocket_send_binary(bb_websocket_t *ws, const void *data, size_t
 
 // Control
 bb_error_t bb_websocket_send_ping(bb_websocket_t *ws, const void *payload, size_t length);
+/*
+ * Starts the closing handshake. The Close frame is queued behind whatever is
+ * already waiting to be sent and delivered by the event loop (a full socket does
+ * not lose or stall it); this call returns once it is queued and the session is
+ * CLOSING. The connection is closed when the peer's Close has arrived, or when
+ * the close timeout (bb_websocket_set_close_timeout) expires, whichever comes
+ * first; the close callback then runs.
+ */
 bb_error_t bb_websocket_send_close(bb_websocket_t *ws, uint16_t code, const char *reason);
 
 static inline bb_error_t bb_websocket_close(bb_websocket_t *ws)
