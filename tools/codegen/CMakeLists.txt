@@ -8,6 +8,7 @@ configure_file(
 
 add_library(bb_codegen_core
     src/manifest.c
+    src/ir.c
     src/generators/persist_schema.c
 )
 

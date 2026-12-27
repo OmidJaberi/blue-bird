@@ -38,7 +38,9 @@ same way a `.proto` file sits next to the service that uses it.
 Field options: `type` (`int`, `string`, `uuid`, `blob`), `size` (required
 for `string`/`blob`), `primary_key`, `required`, `unique`,
 `auto_generate` (only on a `uuid` field: `bb_repo_insert()` fills it when
-empty), `references` (`{ "schema": ..., "field": ... }`). See
+empty), `references` (`{ "schema": ..., "field": ... }`). A reference is
+resolved project-wide: the referenced schema manifest and field must be part
+of the same `bb-codegen generate`/`check` invocation. See
 [Field Flags](../persist/schemas.md#field-flags) for what each flag does today.
 
 ---
@@ -52,7 +54,8 @@ bb-codegen generate --out <dir> path/to/manifest.schema.json
 Writes `<Name>_schema.generated.h` (the struct + `extern` declarations) and
 `<Name>_schema.generated.c` (the `bb_field_t[]` + `bb_schema_t`
 definitions) into `<dir>`. Multiple manifests can be passed at once — the
-shell expands the glob, the tool doesn't do its own directory scanning.
+shell expands the glob, the tool does not do its own directory scanning. The
+complete input set is loaded and validated before any generator writes files.
 
 ```c
 #include "Task_schema.generated.h"
@@ -71,6 +74,38 @@ bb-codegen check --out <dir> path/to/manifest.schema.json
 Regenerates in memory and diffs against what's on disk. Exits non-zero and
 names the stale files if a manifest was edited without regenerating —
 intended as a CI step, not something you run by hand day-to-day.
+
+---
+
+# Project Model and Validation
+
+Before dispatching to generators, `bb-codegen` builds a shared project
+intermediate representation (IR). It retains each parsed manifest together
+with normalized `kind`, `name`, `version`, source path, and resolved dependency
+indices. The JSON remains available to generators, so the IR does not discard
+kind-specific metadata.
+
+The project preflight currently checks:
+
+- Every input is a valid manifest with a positive integer version and
+  non-empty string `kind` and `name`.
+- A `(kind, name)` pair is unique within the input set.
+- Every `persist.schema` field reference names a schema in the input set.
+- The referenced schema contains the requested field.
+
+Preflight happens before generation/check dispatch, avoiding partially updated
+output when a cross-manifest reference is unresolved. Dependency edges are
+available to future generators through `ir.h`; reference cycles are not
+rejected because schema references do not necessarily imply generation order.
+
+Example:
+
+```bash
+bb-codegen generate --out generated schemas/*.schema.json
+```
+
+If `Task` references `Organization.id`, both schema manifests must be included
+in that command.
 
 ---
 

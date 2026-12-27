@@ -14,7 +14,7 @@ static size_t g_generator_count = 0;
 
 int bb_codegen_register_generator(const char *kind, const bb_codegen_generator_t *generator)
 {
-    if (!kind || !generator)
+    if (!kind || !*kind || !generator || !generator->generate || !generator->check)
         return -1;
 
     if (bb_codegen_get_generator(kind))
@@ -62,21 +62,21 @@ bb_json_t *bb_codegen_load_manifest(const char *path)
     bb_json_t *kind = bb_json_object_get_value(manifest, "kind");
     bb_json_t *name = bb_json_object_get_value(manifest, "name");
 
-    if (!version || bb_json_get_type(version) != BB_JSON_INT)
+    if (!version || bb_json_get_type(version) != BB_JSON_INT || bb_json_get_value_integer(version) <= 0)
     {
         fprintf(stderr, "bb-codegen: manifest '%s' is missing an integer \"version\"\n", path);
         bb_json_destroy(manifest);
         return NULL;
     }
 
-    if (!kind || bb_json_get_type(kind) != BB_JSON_TEXT)
+    if (!kind || bb_json_get_type(kind) != BB_JSON_TEXT || !*bb_json_get_value_text(kind))
     {
         fprintf(stderr, "bb-codegen: manifest '%s' is missing a string \"kind\"\n", path);
         bb_json_destroy(manifest);
         return NULL;
     }
 
-    if (!name || bb_json_get_type(name) != BB_JSON_TEXT)
+    if (!name || bb_json_get_type(name) != BB_JSON_TEXT || !*bb_json_get_value_text(name))
     {
         fprintf(stderr, "bb-codegen: manifest '%s' is missing a string \"name\"\n", path);
         bb_json_destroy(manifest);

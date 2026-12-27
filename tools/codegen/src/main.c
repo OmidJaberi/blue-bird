@@ -1,4 +1,5 @@
 #include "manifest.h"
+#include "ir.h"
 #include "generators/persist_schema.h"
 
 #include <stdio.h>
