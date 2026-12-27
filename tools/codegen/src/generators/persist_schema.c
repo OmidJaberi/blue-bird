@@ -160,8 +160,41 @@ static const char *bb_codegen_basename(const char *path)
 {
     const char *slash = strrchr(path, '/');
     const char *backslash = strrchr(path, '\\');
-    const char *last = slash > backslash ? slash : backslash;
+    const char *last;
+
+    /* Do not relationally compare a valid pointer with NULL. Apart from
+     * being undefined behavior, Windows paths commonly contain only one
+     * of these separator styles. */
+    if (!slash)
+        last = backslash;
+    else if (!backslash)
+        last = slash;
+    else
+        last = slash > backslash ? slash : backslash;
+
     return last ? last + 1 : path;
+}
+
+/* Git may check generated files out with CRLF on Windows while the
+ * templates deliberately render canonical LF. Treat those line endings
+ * as equivalent during drift checks; all other bytes remain significant. */
+static int bb_codegen_text_equal(const char *expected, const char *actual)
+{
+    while (*expected && *actual)
+    {
+        if (*expected == '\r' && expected[1] == '\n')
+            expected++;
+        if (*actual == '\r' && actual[1] == '\n')
+            actual++;
+
+        if (*expected != *actual)
+            return 0;
+
+        expected++;
+        actual++;
+    }
+
+    return *expected == '\0' && *actual == '\0';
 }
 
 /* ---------------------------
@@ -664,7 +697,7 @@ static int bb_codegen_persist_schema_check(bb_json_t *manifest, const char *mani
     int stale = 0;
 
     char *existing_header = bb_codegen_read_file_or_null(header_path);
-    if (!existing_header || strcmp(existing_header, header) != 0)
+    if (!existing_header || !bb_codegen_text_equal(header, existing_header))
     {
         fprintf(stderr, "bb-codegen: STALE (or missing): %s\n", header_path);
         stale = 1;
@@ -672,7 +705,7 @@ static int bb_codegen_persist_schema_check(bb_json_t *manifest, const char *mani
     free(existing_header);
 
     char *existing_source = bb_codegen_read_file_or_null(source_path);
-    if (!existing_source || strcmp(existing_source, source) != 0)
+    if (!existing_source || !bb_codegen_text_equal(source, existing_source))
     {
         fprintf(stderr, "bb-codegen: STALE (or missing): %s\n", source_path);
         stale = 1;
