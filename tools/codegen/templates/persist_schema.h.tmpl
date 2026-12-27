@@ -14,6 +14,10 @@ extern "C" {
 
 
 #include <blue-bird/persist/schema.h>
+#include <blue-bird/persist/repo.h>
+#include <blue-bird/persist/query.h>
+#include <stdio.h>
+#include <string.h>
 {{?needs_uuid}}
 #include <blue-bird/utils/uuid.h>
 {{/needs_uuid}}
@@ -28,6 +32,50 @@ typedef struct {
 
 extern bb_field_t {{struct_name}}_fields[];
 extern bb_schema_t {{struct_name}}_schema;
+
+/* Initialize defaults and validate application-level field constraints. */
+static inline void {{struct_name}}_init({{struct_name}} *entity)
+{
+    if (!entity) return;
+    memset(entity, 0, sizeof(*entity));
+{{#fields}}
+{{init_stmt}}{{/fields}}
+}
+
+static inline int {{struct_name}}_validate(const {{struct_name}} *entity)
+{
+    if (!entity) return -1;
+{{#fields}}
+{{validate_stmt}}{{/fields}}
+    return 0;
+}
+
+/* Type-safe wrappers over the generic repository API. */
+typedef struct { bb_repo_t base; } {{struct_name}}_repo_t;
+static inline void {{struct_name}}_repo_init({{struct_name}}_repo_t *repo,
+    const bb_model_api_t *api, bb_model_handle_t *handle)
+{
+    if (repo) bb_repo_init(&repo->base, api, handle, &{{struct_name}}_schema);
+}
+static inline int {{struct_name}}_repo_insert({{struct_name}}_repo_t *repo, {{struct_name}} *entity)
+{ return (!repo || !entity || {{struct_name}}_validate(entity) != 0) ? -1 : bb_repo_insert(&repo->base, entity); }
+static inline int {{struct_name}}_repo_update({{struct_name}}_repo_t *repo, {{struct_name}} *entity)
+{ return (!repo || !entity || {{struct_name}}_validate(entity) != 0) ? -1 : bb_repo_update(&repo->base, entity); }
+{{?primary_key_is_array}}
+static inline int {{struct_name}}_repo_find_by_pk({{struct_name}}_repo_t *repo, {{struct_name}} *out, const {{primary_key_c_type}} *key)
+{ return (!repo || !out || !key) ? -1 : bb_repo_find_by_pk(&repo->base, out, key); }
+{{/primary_key_is_array}}
+{{?primary_key_is_int}}
+static inline int {{struct_name}}_repo_find_by_pk({{struct_name}}_repo_t *repo, {{struct_name}} *out, const int *key)
+{ return (!repo || !out || !key) ? -1 : bb_repo_find_by_pk(&repo->base, out, key); }
+{{/primary_key_is_int}}
+static inline int {{struct_name}}_repo_find_all({{struct_name}}_repo_t *repo, void **items, size_t *count)
+{ return repo ? bb_repo_find_all(&repo->base, items, count) : -1; }
+static inline int {{struct_name}}_repo_find({{struct_name}}_repo_t *repo, const bb_query_t *query, void **items, size_t *count)
+{ return repo ? bb_repo_find(&repo->base, query, items, count) : -1; }
+
+{{#fields}}
+{{query_stmt}}{{/fields}}
 
 
 #ifdef __cplusplus

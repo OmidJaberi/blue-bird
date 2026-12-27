@@ -14,6 +14,10 @@ extern "C" {
 
 
 #include <blue-bird/persist/schema.h>
+#include <blue-bird/persist/repo.h>
+#include <blue-bird/persist/query.h>
+#include <stdio.h>
+#include <string.h>
 
 #include <blue-bird/utils/uuid.h>
 
@@ -32,6 +36,61 @@ typedef struct {
 
 extern bb_field_t Task_fields[];
 extern bb_schema_t Task_schema;
+
+/* Initialize defaults and validate application-level field constraints. */
+static inline void Task_init(Task *entity)
+{
+    if (!entity) return;
+    memset(entity, 0, sizeof(*entity));
+
+
+
+
+}
+
+static inline int Task_validate(const Task *entity)
+{
+    if (!entity) return -1;
+
+
+    if (memchr(entity->name, '\0', sizeof(entity->name)) == NULL) return -1;
+
+    if (memchr(entity->status, '\0', sizeof(entity->status)) == NULL) return -1;
+
+    return 0;
+}
+
+/* Type-safe wrappers over the generic repository API. */
+typedef struct { bb_repo_t base; } Task_repo_t;
+static inline void Task_repo_init(Task_repo_t *repo,
+    const bb_model_api_t *api, bb_model_handle_t *handle)
+{
+    if (repo) bb_repo_init(&repo->base, api, handle, &Task_schema);
+}
+static inline int Task_repo_insert(Task_repo_t *repo, Task *entity)
+{ return (!repo || !entity || Task_validate(entity) != 0) ? -1 : bb_repo_insert(&repo->base, entity); }
+static inline int Task_repo_update(Task_repo_t *repo, Task *entity)
+{ return (!repo || !entity || Task_validate(entity) != 0) ? -1 : bb_repo_update(&repo->base, entity); }
+
+static inline int Task_repo_find_by_pk(Task_repo_t *repo, Task *out, const char *key)
+{ return (!repo || !out || !key) ? -1 : bb_repo_find_by_pk(&repo->base, out, key); }
+
+
+static inline int Task_repo_find_all(Task_repo_t *repo, void **items, size_t *count)
+{ return repo ? bb_repo_find_all(&repo->base, items, count) : -1; }
+static inline int Task_repo_find(Task_repo_t *repo, const bb_query_t *query, void **items, size_t *count)
+{ return repo ? bb_repo_find(&repo->base, query, items, count) : -1; }
+
+
+static inline int Task_query_where_id(bb_query_t *q, bb_query_op_t op, const char *value)
+{ return bb_query_where(q, "id", op, value); }
+
+static inline int Task_query_where_name(bb_query_t *q, bb_query_op_t op, const char *value)
+{ return bb_query_where(q, "name", op, value); }
+
+static inline int Task_query_where_status(bb_query_t *q, bb_query_op_t op, const char *value)
+{ return bb_query_where(q, "status", op, value); }
+
 
 
 #ifdef __cplusplus

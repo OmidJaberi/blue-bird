@@ -83,6 +83,21 @@ static int bb_codegen_is_valid_identifier(const char *s)
     return 1;
 }
 
+static int bb_codegen_is_c_keyword(const char *s)
+{
+    static const char *const words[] = {
+        "auto", "break", "case", "char", "const", "continue", "default", "do",
+        "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline",
+        "int", "long", "register", "restrict", "return", "short", "signed", "sizeof",
+        "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile",
+        "while", "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex", "_Generic",
+        "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local"
+    };
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i)
+        if (strcmp(s, words[i]) == 0) return 1;
+    return 0;
+}
+
 static char *bb_codegen_to_upper_copy(const char *s)
 {
     size_t len = strlen(s);
@@ -91,6 +106,42 @@ static char *bb_codegen_to_upper_copy(const char *s)
         out[i] = (char)toupper((unsigned char)s[i]);
     out[len] = '\0';
     return out;
+}
+
+
+static char *bb_codegen_c_string_literal(const char *value)
+{
+    size_t n = strlen(value);
+    char *out = malloc(n * 4 + 3);
+    if (!out) return NULL;
+    size_t j = 0;
+    out[j++] = '"';
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)value[i];
+        if (c == '\\' || c == '"') { out[j++] = '\\'; out[j++] = (char)c; }
+        else if (c == '\n') { out[j++] = '\\'; out[j++] = 'n'; }
+        else if (c == '\r') { out[j++] = '\\'; out[j++] = 'r'; }
+        else if (c == '\t') { out[j++] = '\\'; out[j++] = 't'; }
+        else if (c < 0x20) { free(out); return NULL; }
+        else out[j++] = (char)c;
+    }
+    out[j++] = '"'; out[j] = '\0';
+    return out;
+}
+
+static int bb_codegen_optional_integer(bb_json_t *obj, const char *key, long long *out)
+{
+    bb_json_t *v = bb_json_object_get_value(obj, key);
+    if (!v) return 0;
+    if (bb_json_get_type(v) != BB_JSON_INT) return -1;
+    *out = bb_json_get_value_integer(v);
+    return 1;
+}
+
+static int bb_codegen_optional_bool_is_valid(bb_json_t *obj, const char *key)
+{
+    bb_json_t *v = bb_json_object_get_value(obj, key);
+    return !v || bb_json_get_type(v) == BB_JSON_BOOL;
 }
 
 static int bb_codegen_bool_field(bb_json_t *obj, const char *key)
@@ -142,7 +193,7 @@ static int bb_codegen_build_field_view(bb_json_t *field_json,
 
     const char *name = bb_json_get_value_text(name_j);
 
-    if (!bb_codegen_is_valid_identifier(name))
+    if (!bb_codegen_is_valid_identifier(name) || bb_codegen_is_c_keyword(name) || strlen(name) > 80)
     {
         fprintf(stderr, "bb-codegen: %s: field \"%s\" is not a valid C identifier\n",
                 manifest_path, name);
@@ -164,6 +215,7 @@ static int bb_codegen_build_field_view(bb_json_t *field_json,
     char size_expr[64];
     const char *type_enum;
     int is_uuid = 0;
+    int string_capacity = 0;
 
     if (strcmp(type, "int") == 0)
     {
@@ -191,6 +243,7 @@ static int bb_codegen_build_field_view(bb_json_t *field_json,
         }
 
         int size = bb_json_get_value_integer(size_j);
+        string_capacity = size;
 
         if (strcmp(type, "string") == 0)
         {
@@ -217,6 +270,13 @@ static int bb_codegen_build_field_view(bb_json_t *field_json,
     int required      = bb_codegen_bool_field(field_json, "required");
     int unique        = bb_codegen_bool_field(field_json, "unique");
     int auto_generate = bb_codegen_bool_field(field_json, "auto_generate");
+    if (!bb_codegen_optional_bool_is_valid(field_json, "primary_key") ||
+        !bb_codegen_optional_bool_is_valid(field_json, "required") ||
+        !bb_codegen_optional_bool_is_valid(field_json, "unique") ||
+        !bb_codegen_optional_bool_is_valid(field_json, "auto_generate")) {
+        fprintf(stderr, "bb-codegen: %s: field \"%s\" boolean options must be JSON booleans\n", manifest_path, name);
+        return -1;
+    }
 
     char flags_expr[160] = "";
     int have_flag = 0;
@@ -238,9 +298,84 @@ static int bb_codegen_build_field_view(bb_json_t *field_json,
     if (!have_flag)
         strcpy(flags_expr, "BB_FIELD_NONE");
 
-    char name_literal[128];
-    snprintf(name_literal, sizeof(name_literal), "\"%s\"", name);
+    char *name_literal = bb_codegen_c_string_literal(name);
+    if (!name_literal) return -1;
 
+    char init_stmt[512] = "";
+    char validate_stmt[1024] = "";
+    char query_stmt[512] = "";
+    bb_json_t *default_j = bb_json_object_get_value(field_json, "default");
+    long long min_value = 0, max_value = 0;
+    int has_min = bb_codegen_optional_integer(field_json, "min", &min_value);
+    int has_max = bb_codegen_optional_integer(field_json, "max", &max_value);
+    if (has_min < 0 || has_max < 0 || (has_min && has_max && min_value > max_value) ||
+        ((has_min || has_max) && strcmp(type, "int") != 0)) {
+        fprintf(stderr, "bb-codegen: %s: field \"%s\" has invalid or incompatible min/max constraints\n", manifest_path, name);
+        free(name_literal); return -1;
+    }
+    if (default_j) {
+        if (strcmp(type, "int") == 0 && bb_json_get_type(default_j) == BB_JSON_INT) {
+            long long default_value = bb_json_get_value_integer(default_j);
+            if ((has_min && default_value < min_value) || (has_max && default_value > max_value)) {
+                fprintf(stderr, "bb-codegen: %s: field \"%s\" default violates min/max constraints\n", manifest_path, name);
+                free(name_literal); return -1;
+            }
+            snprintf(init_stmt, sizeof(init_stmt), "    entity->%s = %lld;\n", name, default_value);
+        }
+        else if (strcmp(type, "string") == 0 && bb_json_get_type(default_j) == BB_JSON_TEXT) {
+            const char *default_text = bb_json_get_value_text(default_j);
+            if (strlen(default_text) >= (size_t)string_capacity) {
+                fprintf(stderr, "bb-codegen: %s: field \"%s\" default does not fit its string capacity\n", manifest_path, name);
+                free(name_literal); return -1;
+            }
+            char *lit = bb_codegen_c_string_literal(default_text);
+            if (!lit) { free(name_literal); return -1; }
+            snprintf(init_stmt, sizeof(init_stmt), "    snprintf(entity->%s, sizeof(entity->%s), \"%%s\", %s);\n", name, name, lit);
+            free(lit);
+        } else {
+            fprintf(stderr, "bb-codegen: %s: field \"%s\" has a default incompatible with type \"%s\"\n", manifest_path, name, type);
+            free(name_literal); return -1;
+        }
+    }
+    if (strcmp(type, "int") != 0 && strcmp(type, "string") != 0 &&
+        (bb_json_object_get_value(field_json, "min_length") || bb_json_object_get_value(field_json, "max_length"))) {
+        fprintf(stderr, "bb-codegen: %s: field \"%s\" string length constraints require type string\n", manifest_path, name);
+        free(name_literal); return -1;
+    }
+    if (strcmp(type, "int") == 0) {
+        snprintf(query_stmt, sizeof(query_stmt), "static inline int __MODEL___query_where_%s(bb_query_t *q, bb_query_op_t op, const int *value)\n{ return bb_query_where(q, \"%s\", op, value); }\n", name, name);
+        if (has_min) snprintf(validate_stmt + strlen(validate_stmt), sizeof(validate_stmt)-strlen(validate_stmt), "    if (entity->%s < %lld) return -1;\n", name, min_value);
+        if (has_max) snprintf(validate_stmt + strlen(validate_stmt), sizeof(validate_stmt)-strlen(validate_stmt), "    if (entity->%s > %lld) return -1;\n", name, max_value);
+    } else if (strcmp(type, "string") == 0 || strcmp(type, "uuid") == 0) {
+        snprintf(query_stmt, sizeof(query_stmt), "static inline int __MODEL___query_where_%s(bb_query_t *q, bb_query_op_t op, const char *value)\n{ return bb_query_where(q, \"%s\", op, value); }\n", name, name);
+        if (strcmp(type, "uuid") == 0) goto query_ready;
+
+        long long min_length = 0, max_length = 0;
+        int has_min_length = bb_codegen_optional_integer(field_json, "min_length", &min_length);
+        int has_max_length = bb_codegen_optional_integer(field_json, "max_length", &max_length);
+        if (has_min_length < 0 || has_max_length < 0 || min_length < 0 || max_length < 0 ||
+            (has_min_length && has_max_length && min_length > max_length) ||
+            (has_min_length && min_length >= string_capacity) ||
+            (has_max_length && max_length >= string_capacity)) {
+            fprintf(stderr, "bb-codegen: %s: field \"%s\" has invalid string length constraints\n", manifest_path, name);
+            free(name_literal); return -1;
+        }
+        snprintf(validate_stmt, sizeof(validate_stmt), "    if (memchr(entity->%s, '\\0', sizeof(entity->%s)) == NULL) return -1;\n", name, name);
+        if (default_j && bb_json_get_type(default_j) == BB_JSON_TEXT) {
+            size_t default_length = strlen(bb_json_get_value_text(default_j));
+            if ((has_min_length && default_length < (size_t)min_length) ||
+                (has_max_length && default_length > (size_t)max_length) ||
+                (required && default_length == 0)) {
+                fprintf(stderr, "bb-codegen: %s: field \"%s\" default violates string constraints\n", manifest_path, name);
+                free(name_literal); return -1;
+            }
+        }
+        if (has_min_length) snprintf(validate_stmt + strlen(validate_stmt), sizeof(validate_stmt)-strlen(validate_stmt), "    if (strlen(entity->%s) < %lld) return -1;\n", name, min_length);
+        if (has_max_length) snprintf(validate_stmt + strlen(validate_stmt), sizeof(validate_stmt)-strlen(validate_stmt), "    if (strlen(entity->%s) > %lld) return -1;\n", name, max_length);
+        if (required) snprintf(validate_stmt + strlen(validate_stmt), sizeof(validate_stmt)-strlen(validate_stmt), "    if (entity->%s[0] == '\\0') return -1;\n", name);
+    }
+
+query_ready:
     char references_schema_expr[128] = "NULL";
     char references_field_expr[128] = "NULL";
 
@@ -260,14 +395,24 @@ static int bb_codegen_build_field_view(bb_json_t *field_json,
             return -1;
         }
 
-        snprintf(references_schema_expr, sizeof(references_schema_expr),
-                 "\"%s\"", bb_json_get_value_text(ref_schema));
-        snprintf(references_field_expr, sizeof(references_field_expr),
-                 "\"%s\"", bb_json_get_value_text(ref_field));
+        char *schema_literal = bb_codegen_c_string_literal(bb_json_get_value_text(ref_schema));
+        char *field_literal = bb_codegen_c_string_literal(bb_json_get_value_text(ref_field));
+        if (!schema_literal || !field_literal ||
+            strlen(schema_literal) >= sizeof(references_schema_expr) ||
+            strlen(field_literal) >= sizeof(references_field_expr)) {
+            free(schema_literal); free(field_literal); free(name_literal); return -1;
+        }
+        snprintf(references_schema_expr, sizeof(references_schema_expr), "%s", schema_literal);
+        snprintf(references_field_expr, sizeof(references_field_expr), "%s", field_literal);
+        free(schema_literal); free(field_literal);
     }
 
     bb_json_object_set_value(out_field, "name", TEXTV(name));
     bb_json_object_set_value(out_field, "name_literal", TEXTV(name_literal));
+    bb_json_object_set_value(out_field, "init_stmt", TEXTV(init_stmt));
+    bb_json_object_set_value(out_field, "validate_stmt", TEXTV(validate_stmt));
+    bb_json_object_set_value(out_field, "query_stmt", TEXTV(query_stmt));
+    free(name_literal);
     bb_json_object_set_value(out_field, "c_decl", TEXTV(c_decl));
     bb_json_object_set_value(out_field, "type_enum", TEXTV(type_enum));
     bb_json_object_set_value(out_field, "size_expr", TEXTV(size_expr));
@@ -285,7 +430,7 @@ static int bb_codegen_build_view_model(bb_json_t *manifest, const char *manifest
 {
     const char *struct_name = bb_json_get_value_text(bb_json_object_get_value(manifest, "name"));
 
-    if (!bb_codegen_is_valid_identifier(struct_name))
+    if (!bb_codegen_is_valid_identifier(struct_name) || bb_codegen_is_c_keyword(struct_name) || strlen(struct_name) > 80)
     {
         fprintf(stderr, "bb-codegen: %s: \"name\" (\"%s\") is not a valid C identifier\n",
                 manifest_path, struct_name);
@@ -343,6 +488,19 @@ static int bb_codegen_build_view_model(bb_json_t *manifest, const char *manifest
         if (is_uuid)
             needs_uuid = 1;
 
+        bb_json_t *query_j = bb_json_object_get_value(field_view, "query_stmt");
+        if (query_j && bb_json_get_type(query_j) == BB_JSON_TEXT) {
+            const char *qsrc = bb_json_get_value_text(query_j);
+            if (strstr(qsrc, "__MODEL__")) {
+                char qbuf[512];
+                snprintf(qbuf, sizeof(qbuf), "%s", qsrc);
+                char *marker = strstr(qbuf, "__MODEL__");
+                char replaced[512];
+                size_t prefix = (size_t)(marker - qbuf);
+                snprintf(replaced, sizeof(replaced), "%.*s%s%s", (int)prefix, qbuf, struct_name, marker + 9);
+                bb_json_object_set_value(field_view, "query_stmt", TEXTV(replaced));
+            }
+        }
         bb_json_array_push(fields_view, field_view);
     }
 
@@ -380,16 +538,26 @@ static int bb_codegen_build_view_model(bb_json_t *manifest, const char *manifest
     snprintf(header_guard, sizeof(header_guard), "BB_GENERATED_%s_SCHEMA_H", header_guard_upper);
     free(header_guard_upper);
 
-    char table_name_literal[128];
-    snprintf(table_name_literal, sizeof(table_name_literal), "\"%s\"", table_name);
+    char *table_name_literal = bb_codegen_c_string_literal(table_name);
+    if (!table_name_literal) { bb_json_destroy(fields_view); return -1; }
 
     bb_json_t *model = bb_json_new_object();
     bb_json_object_set_value(model, "manifest_path", TEXTV(bb_codegen_basename(manifest_path)));
     bb_json_object_set_value(model, "struct_name", TEXTV(struct_name));
     bb_json_object_set_value(model, "table_name_literal", TEXTV(table_name_literal));
+    free(table_name_literal);
     bb_json_object_set_value(model, "header_guard", TEXTV(header_guard));
     bb_json_object_set_value(model, "field_count", INTV((int)field_count));
     bb_json_object_set_value(model, "primary_key_index", INTV((int)primary_key_index));
+    bb_json_t *pk_json = bb_json_array_get_index(fields_j, (unsigned int)primary_key_index);
+    const char *pk_name = bb_json_get_value_text(bb_json_object_get_value(pk_json, "name"));
+    const char *pk_type = bb_json_get_value_text(bb_json_object_get_value(pk_json, "type"));
+    const char *pk_c_type = (strcmp(pk_type, "int") == 0) ? "int" :
+                            (strcmp(pk_type, "blob") == 0) ? "unsigned char" : "char";
+    bb_json_object_set_value(model, "primary_key_name", TEXTV(pk_name));
+    bb_json_object_set_value(model, "primary_key_c_type", TEXTV(pk_c_type));
+    bb_json_object_set_value(model, "primary_key_is_array", BOOLV(strcmp(pk_type, "int") != 0));
+    bb_json_object_set_value(model, "primary_key_is_int", BOOLV(strcmp(pk_type, "int") == 0));
     bb_json_object_set_value(model, "needs_uuid", BOOLV(needs_uuid));
     bb_json_object_set_value(model, "fields", fields_view);
 

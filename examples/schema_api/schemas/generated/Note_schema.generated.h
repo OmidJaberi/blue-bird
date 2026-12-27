@@ -14,6 +14,10 @@ extern "C" {
 
 
 #include <blue-bird/persist/schema.h>
+#include <blue-bird/persist/repo.h>
+#include <blue-bird/persist/query.h>
+#include <stdio.h>
+#include <string.h>
 
 #include <blue-bird/utils/uuid.h>
 
@@ -34,6 +38,67 @@ typedef struct {
 
 extern bb_field_t Note_fields[];
 extern bb_schema_t Note_schema;
+
+/* Initialize defaults and validate application-level field constraints. */
+static inline void Note_init(Note *entity)
+{
+    if (!entity) return;
+    memset(entity, 0, sizeof(*entity));
+
+
+
+
+
+}
+
+static inline int Note_validate(const Note *entity)
+{
+    if (!entity) return -1;
+
+
+    if (memchr(entity->title, '\0', sizeof(entity->title)) == NULL) return -1;
+    if (entity->title[0] == '\0') return -1;
+
+    if (memchr(entity->body, '\0', sizeof(entity->body)) == NULL) return -1;
+
+
+    return 0;
+}
+
+/* Type-safe wrappers over the generic repository API. */
+typedef struct { bb_repo_t base; } Note_repo_t;
+static inline void Note_repo_init(Note_repo_t *repo,
+    const bb_model_api_t *api, bb_model_handle_t *handle)
+{
+    if (repo) bb_repo_init(&repo->base, api, handle, &Note_schema);
+}
+static inline int Note_repo_insert(Note_repo_t *repo, Note *entity)
+{ return (!repo || !entity || Note_validate(entity) != 0) ? -1 : bb_repo_insert(&repo->base, entity); }
+static inline int Note_repo_update(Note_repo_t *repo, Note *entity)
+{ return (!repo || !entity || Note_validate(entity) != 0) ? -1 : bb_repo_update(&repo->base, entity); }
+
+static inline int Note_repo_find_by_pk(Note_repo_t *repo, Note *out, const char *key)
+{ return (!repo || !out || !key) ? -1 : bb_repo_find_by_pk(&repo->base, out, key); }
+
+
+static inline int Note_repo_find_all(Note_repo_t *repo, void **items, size_t *count)
+{ return repo ? bb_repo_find_all(&repo->base, items, count) : -1; }
+static inline int Note_repo_find(Note_repo_t *repo, const bb_query_t *query, void **items, size_t *count)
+{ return repo ? bb_repo_find(&repo->base, query, items, count) : -1; }
+
+
+static inline int Note_query_where_id(bb_query_t *q, bb_query_op_t op, const char *value)
+{ return bb_query_where(q, "id", op, value); }
+
+static inline int Note_query_where_title(bb_query_t *q, bb_query_op_t op, const char *value)
+{ return bb_query_where(q, "title", op, value); }
+
+static inline int Note_query_where_body(bb_query_t *q, bb_query_op_t op, const char *value)
+{ return bb_query_where(q, "body", op, value); }
+
+static inline int Note_query_where_pinned(bb_query_t *q, bb_query_op_t op, const int *value)
+{ return bb_query_where(q, "pinned", op, value); }
+
 
 
 #ifdef __cplusplus

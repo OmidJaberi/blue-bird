@@ -37,11 +37,37 @@ same way a `.proto` file sits next to the service that uses it.
 
 Field options: `type` (`int`, `string`, `uuid`, `blob`), `size` (required
 for `string`/`blob`), `primary_key`, `required`, `unique`,
-`auto_generate` (only on a `uuid` field: `bb_repo_insert()` fills it when
-empty), `references` (`{ "schema": ..., "field": ... }`). A reference is
-resolved project-wide: the referenced schema manifest and field must be part
-of the same `bb-codegen generate`/`check` invocation. See
-[Field Flags](../persist/schemas.md#field-flags) for what each flag does today.
+`auto_generate` (only on a `uuid` field: repository inserts fill it when
+empty), `references` (`{ "schema": ..., "field": ... }`), and generated-code
+constraints/defaults:
+
+| Option | Supported types | Behavior |
+|---|---|---|
+| `default` | `int`, `string` | Applied by `<Name>_init()` after zero-initialization |
+| `min`, `max` | `int` | Checked by `<Name>_validate()` |
+| `min_length`, `max_length` | `string` | Checked by `<Name>_validate()` |
+
+String constraints are checked against the bounded field buffer. `max_length`
+must be smaller than `size` so the terminating NUL always fits. A `required`
+string must be non-empty. The generated validator also rejects a string field
+whose buffer has no NUL terminator. The generic runtime schema metadata remains
+unchanged; these application-level constraints are enforced by generated
+helpers and the generated repository's insert/update wrappers. Direct calls to
+the generic `bb_repo_*` API do not invoke them.
+
+Generated headers additionally provide `<Name>_repo_t`, initialization,
+insert/update/find helpers, and typed `<Name>_query_where_<field>()` helpers
+for `int`, `string`, and `uuid` fields. They are thin wrappers over the
+existing persistence API, not a second repository implementation.
+
+The storage runtime currently supports only `int`, `string`, `uuid`, and
+`blob`. Wider integer types, booleans, floating-point values, nullable storage,
+and enum metadata are intentionally not accepted as aliases yet: adding them
+requires matching serialization and backend semantics, not merely new C
+member declarations. A reference is resolved project-wide: the referenced
+schema manifest and field must be part of the same `bb-codegen generate`/`check`
+invocation. See [Field Flags](../persist/schemas.md#field-flags) for what each
+flag does today.
 
 ---
 

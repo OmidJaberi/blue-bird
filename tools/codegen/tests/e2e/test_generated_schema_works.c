@@ -27,7 +27,7 @@ static void test_generated_struct_layout(void)
 {
     printf("\tTesting generated struct/schema metadata is correct...\n");
 
-    BB_ASSERT(Task_schema.field_count == 3);
+    BB_ASSERT(Task_schema.field_count == 4);
     BB_ASSERT(Task_schema.primary_key_index == 0);
     BB_ASSERT(Task_schema.struct_size == sizeof(Task));
     BB_ASSERT(strcmp(Task_schema.name, "tasks") == 0);
@@ -50,6 +50,21 @@ static void test_generated_struct_layout(void)
     BB_ASSERT(status_field->flags == BB_FIELD_NONE);
 
     BB_ASSERT(bb_schema_validate(&Task_schema) == 0);
+
+    Task initialized;
+    Task_init(&initialized);
+    BB_ASSERT(strcmp(initialized.status, "todo") == 0);
+    BB_ASSERT(initialized.priority == 3);
+    BB_ASSERT(Task_validate(&initialized) != 0); /* required name */
+    strncpy(initialized.name, "Ship Stage 2", sizeof(initialized.name) - 1);
+    BB_ASSERT(Task_validate(&initialized) == 0);
+    initialized.priority = 9;
+    BB_ASSERT(Task_validate(&initialized) != 0);
+
+    bb_query_t query;
+    bb_query_init(&query, &Task_schema);
+    int minimum_priority = 2;
+    BB_ASSERT(Task_query_where_priority(&query, BB_OP_GTE, &minimum_priority) == 0);
 }
 
 static void test_generated_schema_works_end_to_end(void)
@@ -63,28 +78,27 @@ static void test_generated_schema_works_end_to_end(void)
     bb_model_handle_t *h = api->open(db_path);
     BB_ASSERT(h != NULL);
 
-    bb_repo_t repo;
-    bb_repo_init(&repo, api, h, &Task_schema);
+    Task_repo_t repo;
+    Task_repo_init(&repo, api, h);
 
-    Task t = {0};
+    Task t;
+    Task_init(&t);
     strncpy(t.name, "Write the codegen tool", sizeof(t.name) - 1);
     strncpy(t.status, "in_progress", sizeof(t.status) - 1);
-    /* id left zeroed -- not exercising uuid generation here, just
-     * proving the generated field layout round-trips through SQLite. */
-    strncpy(t.id, "11111111-1111-1111-1111-111111111111", sizeof(t.id));
+    /* The typed repository wrapper applies the schema's UUID auto-generation. */
 
-    BB_ASSERT(bb_repo_insert(&repo, &t) == 0);
+    BB_ASSERT(Task_repo_insert(&repo, &t) == 0);
 
     Task out = {0};
-    BB_ASSERT(bb_repo_find_by_pk(&repo, &out, t.id) == 0);
+    BB_ASSERT(Task_repo_find_by_pk(&repo, &out, t.id) == 0);
     BB_ASSERT(strcmp(out.name, "Write the codegen tool") == 0);
     BB_ASSERT(strcmp(out.status, "in_progress") == 0);
 
     strncpy(t.status, "done", sizeof(t.status) - 1);
-    BB_ASSERT(bb_repo_update(&repo, &t) == 0);
+    BB_ASSERT(Task_repo_update(&repo, &t) == 0);
 
     memset(&out, 0, sizeof(out));
-    BB_ASSERT(bb_repo_find_by_pk(&repo, &out, t.id) == 0);
+    BB_ASSERT(Task_repo_find_by_pk(&repo, &out, t.id) == 0);
     BB_ASSERT(strcmp(out.status, "done") == 0);
 
     api->close(h);
