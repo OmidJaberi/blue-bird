@@ -111,6 +111,27 @@ int bb_codegen_project_load(const char *const *paths, size_t count,
             m->dependencies[m->dependency_count++] = (size_t)target;
         }
     }
+    /* Resolve web.resource -> persist.schema model references. */
+    for (size_t i = 0; i < count; ++i) {
+        bb_codegen_ir_manifest_t *m = &p->manifests[i];
+        if (strcmp(m->kind, "web.resource") != 0) continue;
+        bb_json_t *schema = bb_json_object_get_value(m->manifest, "schema");
+        if (!schema || bb_json_get_type(schema) != BB_JSON_TEXT) {
+            fprintf(stderr, "bb-codegen: %s: web.resource requires a string schema reference\n", m->path);
+            goto fail;
+        }
+        const char *target_name = bb_json_get_value_text(schema);
+        long target = find_schema(p, target_name);
+        if (target < 0) {
+            fprintf(stderr, "bb-codegen: %s: references unknown persist.schema '%s' (include it in this generation set)\n", m->path, target_name);
+            goto fail;
+        }
+        size_t *deps = realloc(m->dependencies, (m->dependency_count + 1) * sizeof(*deps));
+        if (!deps) goto fail;
+        m->dependencies = deps;
+        m->dependencies[m->dependency_count++] = (size_t)target;
+    }
+
     *out_project = p;
     return 0;
 fail:

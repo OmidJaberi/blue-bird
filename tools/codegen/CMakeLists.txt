@@ -10,6 +10,7 @@ add_library(bb_codegen_core
     src/manifest.c
     src/ir.c
     src/generators/persist_schema.c
+    src/generators/web_resource.c
 )
 
 target_include_directories(bb_codegen_core

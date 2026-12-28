@@ -1,6 +1,7 @@
 #include "manifest.h"
 #include "ir.h"
 #include "generators/persist_schema.h"
+#include "generators/web_resource.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -26,7 +27,7 @@ static void print_usage(const char *argv0)
 static void register_generators(void)
 {
     bb_codegen_register_generator("persist.schema", &bb_codegen_persist_schema_generator);
-    /* Future kinds (web.route, security.policy, ...) register here. */
+    bb_codegen_register_generator("web.resource", &bb_codegen_web_resource_generator);
 }
 
 int main(int argc, char **argv)
@@ -69,6 +70,11 @@ int main(int argc, char **argv)
 
     register_generators();
 
+    const char **manifest_paths = (const char **)&argv[4];
+    bb_codegen_project_t *project = NULL;
+    if (bb_codegen_project_load(manifest_paths, (size_t)(argc - 4), &project) != 0)
+        return 1;
+
     int failures = 0;
 
     for (int i = 4; i < argc; i++)
@@ -77,5 +83,6 @@ int main(int argc, char **argv)
             failures++;
     }
 
+    bb_codegen_project_destroy(project);
     return failures > 0 ? 1 : 0;
 }
