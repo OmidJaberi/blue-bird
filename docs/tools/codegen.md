@@ -1,16 +1,15 @@
 # bb-codegen
 
-`bb-codegen` turns a small JSON manifest into generated C code. Today it
-generates Persist schemas (a struct + `bb_field_t[]` + `bb_schema_t`),
-removing the hand-written `offsetof()` bookkeeping that used to be the only
-way to define a model.
+`bb-codegen` turns small JSON manifests into generated C code. It generates
+Persist schemas (a struct + `bb_field_t[]` + `bb_schema_t`) and web resource
+scaffolding (HTTP route registration, handler hooks, and OpenAPI output).
 
 It's built to be a **universal manifest tool**, not a persist-only script:
 every manifest carries a `"kind"` field, and each kind is handled by an
 independent generator registered with the tool's core. `persist.schema` is
 the only kind that exists right now, but the loader/dispatcher has no
-persist-specific knowledge in it — a future `web.route` or `security.policy`
-kind plugs in the same way.
+persist-specific knowledge in it — new manifest kinds plug in through the
+generator registry.
 
 ---
 
@@ -117,6 +116,7 @@ The project preflight currently checks:
   non-empty string `kind` and `name`.
 - A `(kind, name)` pair is unique within the input set.
 - Every `persist.schema` field reference names a schema in the input set.
+- Every `web.resource.schema` reference names a `persist.schema` in the input set.
 - The referenced schema contains the requested field.
 
 Preflight happens before generation/check dispatch, avoiding partially updated
@@ -177,3 +177,49 @@ make
 
 Not yet fixed at the CMake level — tracked as a follow-up (splitting
 `bb-codegen`'s own build out from the rest of the tree's configure).
+
+---
+
+# Web Resources and OpenAPI
+
+`web.resource` manifests describe a route collection backed by a named
+`persist.schema` manifest. For example:
+
+```json
+{
+  "version": 1,
+  "kind": "web.resource",
+  "name": "TaskResource",
+  "schema": "Task",
+  "path": "/api/tasks",
+  "operations": ["list", "create", "get", "update", "delete"]
+}
+```
+
+`name` and `schema` must be C identifiers. `schema` must resolve to a
+`persist.schema` included in the same generation/check invocation. `path`
+must be a safe absolute path without a trailing slash. `operations` is
+optional (all five operations by default); when present it must be a non-empty
+array of unique values from `list`, `create`, `get`, `update`, and `delete`.
+
+The generator writes:
+
+- `<Name>_resource.generated.h` — handler-hook declarations and a route
+  registration function.
+- `<Name>_resource.generated.c` — `bb_server_add_route()` registrations.
+- `<Name>.openapi.generated.json` — an OpenAPI 3.0.3 path document.
+
+The handler hooks are application-owned. The generator does not invent
+request parsing, persistence, authorization, validation, or response behavior;
+implement those in the declared handlers. This keeps generated route wiring
+small and aligned with the current `bb_http_handler_cb` API.
+
+Generate/check the resource and its model together:
+
+```bash
+bb-codegen generate --out generated schemas/task.schema.json schemas/task.resource.json
+bb-codegen check --out generated schemas/task.schema.json schemas/task.resource.json
+```
+
+Project preflight also resolves each `web.resource.schema` reference to a
+`persist.schema` manifest before dispatching generators.
