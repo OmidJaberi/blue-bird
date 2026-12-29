@@ -71,6 +71,8 @@ static inline int Task_repo_insert(Task_repo_t *repo, Task *entity)
 { return (!repo || !entity || Task_validate(entity) != 0) ? -1 : bb_repo_insert(&repo->base, entity); }
 static inline int Task_repo_update(Task_repo_t *repo, Task *entity)
 { return (!repo || !entity || Task_validate(entity) != 0) ? -1 : bb_repo_update(&repo->base, entity); }
+static inline int Task_repo_remove(Task_repo_t *repo, const void *key)
+{ return (!repo || !key) ? -1 : bb_repo_remove(&repo->base, key); }
 
 static inline int Task_repo_find_by_pk(Task_repo_t *repo, Task *out, const char *key)
 { return (!repo || !out || !key) ? -1 : bb_repo_find_by_pk(&repo->base, out, key); }

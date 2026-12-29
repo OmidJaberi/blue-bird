@@ -77,6 +77,8 @@ static inline int Book_repo_insert(Book_repo_t *repo, Book *entity)
 { return (!repo || !entity || Book_validate(entity) != 0) ? -1 : bb_repo_insert(&repo->base, entity); }
 static inline int Book_repo_update(Book_repo_t *repo, Book *entity)
 { return (!repo || !entity || Book_validate(entity) != 0) ? -1 : bb_repo_update(&repo->base, entity); }
+static inline int Book_repo_remove(Book_repo_t *repo, const void *key)
+{ return (!repo || !key) ? -1 : bb_repo_remove(&repo->base, key); }
 
 static inline int Book_repo_find_by_pk(Book_repo_t *repo, Book *out, const char *key)
 { return (!repo || !out || !key) ? -1 : bb_repo_find_by_pk(&repo->base, out, key); }

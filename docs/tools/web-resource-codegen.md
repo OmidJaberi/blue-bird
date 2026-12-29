@@ -25,7 +25,19 @@ For `TaskResource`, the generator writes:
 - `TaskResource_resource.generated.c` — calls to `bb_server_add_route` using those hooks.
 - `TaskResource.openapi.generated.json` — an OpenAPI 3.0.3 path document.
 
-The handler hooks are intentionally not implemented by the generator. Implement them in application code, where request parsing, schema validation, persistence, authorization, and response serialization can be tailored to the application. The generated registration function only binds the selected HTTP methods and paths; it does not create a router abstraction or imply that CRUD behavior is implemented.
+The handler hooks are intentionally not implemented by the generator. Implement them in application code, where request parsing, authorization, and response serialization can be tailored to the application.
+
+The generated header also includes the referenced `<Schema>_schema.generated.h` and exposes typed repository adapters for the selected operations:
+
+- `TaskResource_repo_list()` delegates to the schema repository's `find_all` wrapper.
+- `TaskResource_repo_create()` delegates to its validated insert wrapper.
+- `TaskResource_repo_get()` delegates to its primary-key lookup wrapper.
+- `TaskResource_repo_update()` delegates to its validated update wrapper.
+- `TaskResource_repo_delete()` delegates to its primary-key remove wrapper.
+
+These adapters keep persistence operations reusable without coupling HTTP handlers to a global repository or hidden application state. Pass the repository explicitly from your application-owned handler context. The `list` adapter returns a backend-allocated contiguous array of schema structs through `void **items`; the caller owns that allocation and must release it with `free()`.
+
+The generated registration function still only binds HTTP methods and paths. It does not implement request parsing, serialization, authorization, pagination, or status-code policy. Those remain application responsibilities.
 
 ## Generate and check
 

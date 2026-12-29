@@ -9,6 +9,7 @@
  */
 
 #include "Task_schema.generated.h"
+#include "TaskResource_resource.generated.h"
 
 #include <blue-bird/error/assert.h>
 #include <blue-bird/persist/model/model_sqlite.h>
@@ -95,11 +96,25 @@ static void test_generated_schema_works_end_to_end(void)
     BB_ASSERT(strcmp(out.status, "in_progress") == 0);
 
     strncpy(t.status, "done", sizeof(t.status) - 1);
-    BB_ASSERT(Task_repo_update(&repo, &t) == 0);
+    BB_ASSERT(TaskResource_repo_update(&repo, &t) == 0);
 
     memset(&out, 0, sizeof(out));
-    BB_ASSERT(Task_repo_find_by_pk(&repo, &out, t.id) == 0);
+    BB_ASSERT(TaskResource_repo_get(&repo, &out, t.id) == 0);
     BB_ASSERT(strcmp(out.status, "done") == 0);
+
+    void *raw_items = NULL;
+    size_t item_count = 0;
+    BB_ASSERT(TaskResource_repo_list(&repo, &raw_items, &item_count) == 0);
+    BB_ASSERT(item_count == 1);
+    BB_ASSERT(strcmp(((Task *)raw_items)[0].name, "Write the codegen tool") == 0);
+    free(raw_items);
+
+    Task created;
+    Task_init(&created);
+    strncpy(created.name, "Created through resource adapter", sizeof(created.name) - 1);
+    BB_ASSERT(TaskResource_repo_create(&repo, &created) == 0);
+    BB_ASSERT(TaskResource_repo_delete(&repo, created.id) == 0);
+    BB_ASSERT(TaskResource_repo_get(&repo, &out, created.id) != 0);
 
     api->close(h);
     cleanup(db_path);

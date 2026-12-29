@@ -30,6 +30,12 @@ static void test_generate_and_check(void)
     char *c=read_all("test_web_resource_out/TaskResource_resource.generated.c");
     char *o=read_all("test_web_resource_out/TaskResource.openapi.generated.json");
     BB_ASSERT(strstr(h,"TaskResource_list_handler")!=NULL);
+    BB_ASSERT(strstr(h,"#include \"Task_schema.generated.h\"")!=NULL);
+    BB_ASSERT(strstr(h,"TaskResource_repo_list")!=NULL);
+    BB_ASSERT(strstr(h,"TaskResource_repo_create")!=NULL);
+    BB_ASSERT(strstr(h,"TaskResource_repo_get")!=NULL);
+    BB_ASSERT(strstr(h,"TaskResource_repo_update")!=NULL);
+    BB_ASSERT(strstr(h,"TaskResource_repo_delete")!=NULL);
     BB_ASSERT(strstr(c,"bb_server_add_route(server, \"POST\", \"/api/tasks\"")!=NULL);
     BB_ASSERT(strstr(c,"/api/tasks/{id}")!=NULL);
     BB_ASSERT(strstr(o,"\"openapi\": \"3.0.3\"")!=NULL);

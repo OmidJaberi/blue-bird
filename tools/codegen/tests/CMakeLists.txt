@@ -27,13 +27,18 @@ add_custom_command(
     OUTPUT
         ${BB_CODEGEN_E2E_OUT_DIR}/Task_schema.generated.h
         ${BB_CODEGEN_E2E_OUT_DIR}/Task_schema.generated.c
+        ${BB_CODEGEN_E2E_OUT_DIR}/TaskResource_resource.generated.h
+        ${BB_CODEGEN_E2E_OUT_DIR}/TaskResource_resource.generated.c
+        ${BB_CODEGEN_E2E_OUT_DIR}/TaskResource.openapi.generated.json
     COMMAND
         $<TARGET_FILE:bb-codegen> generate
             --out ${BB_CODEGEN_E2E_OUT_DIR}
             ${BB_CODEGEN_E2E_FIXTURE_DIR}/task.schema.json
+            ${BB_CODEGEN_E2E_FIXTURE_DIR}/task.resource.json
     DEPENDS
         bb-codegen
         ${BB_CODEGEN_E2E_FIXTURE_DIR}/task.schema.json
+        ${BB_CODEGEN_E2E_FIXTURE_DIR}/task.resource.json
     COMMENT
         "bb-codegen: regenerating fixture schema for codegen e2e test"
 )
@@ -41,6 +46,7 @@ add_custom_command(
 add_executable(codegen_test_generated_schema_works
     e2e/test_generated_schema_works.c
     ${BB_CODEGEN_E2E_OUT_DIR}/Task_schema.generated.c
+    ${BB_CODEGEN_E2E_OUT_DIR}/TaskResource_resource.generated.h
 )
 
 target_include_directories(codegen_test_generated_schema_works
@@ -51,6 +57,7 @@ target_include_directories(codegen_test_generated_schema_works
 target_link_libraries(codegen_test_generated_schema_works
     PRIVATE
         bluebird_persist
+        bluebird_web
         bluebird_error
 )
 

@@ -55,7 +55,7 @@ helpers and the generated repository's insert/update wrappers. Direct calls to
 the generic `bb_repo_*` API do not invoke them.
 
 Generated headers additionally provide `<Name>_repo_t`, initialization,
-insert/update/find helpers, and typed `<Name>_query_where_<field>()` helpers
+insert/update/remove/find helpers, and typed `<Name>_query_where_<field>()` helpers
 for `int`, `string`, and `uuid` fields. They are thin wrappers over the
 existing persistence API, not a second repository implementation.
 
@@ -209,10 +209,14 @@ The generator writes:
 - `<Name>_resource.generated.c` — `bb_server_add_route()` registrations.
 - `<Name>.openapi.generated.json` — an OpenAPI 3.0.3 path document.
 
-The handler hooks are application-owned. The generator does not invent
-request parsing, persistence, authorization, validation, or response behavior;
-implement those in the declared handlers. This keeps generated route wiring
-small and aligned with the current `bb_http_handler_cb` API.
+The handler hooks are application-owned. The generated resource header
+includes the referenced schema header and supplies typed repository adapters
+for the selected CRUD operations. The adapters accept an explicit
+`<Schema>_repo_t *`, delegate to the schema's validated repository wrappers,
+and avoid hidden global state. The list adapter returns a backend-allocated
+contiguous array that the caller must free. HTTP request parsing, authorization,
+serialization, pagination, and response policy remain application-owned; this
+keeps route wiring aligned with the current `bb_http_handler_cb` API.
 
 Generate/check the resource and its model together:
 

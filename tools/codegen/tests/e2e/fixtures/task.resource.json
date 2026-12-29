@@ -1,8 +1,8 @@
 {
-  "version": 1,
-  "kind": "web.resource",
-  "name": "TaskResource",
-  "schema": "Task",
-  "path": "/api/tasks",
-  "operations": ["list", "create", "get", "update", "delete"]
+    "version": 1,
+    "kind": "web.resource",
+    "name": "TaskResource",
+    "schema": "Task",
+    "path": "/api/tasks",
+    "operations": ["list", "create", "get", "update", "delete"]
 }

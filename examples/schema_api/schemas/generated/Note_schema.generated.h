@@ -76,6 +76,8 @@ static inline int Note_repo_insert(Note_repo_t *repo, Note *entity)
 { return (!repo || !entity || Note_validate(entity) != 0) ? -1 : bb_repo_insert(&repo->base, entity); }
 static inline int Note_repo_update(Note_repo_t *repo, Note *entity)
 { return (!repo || !entity || Note_validate(entity) != 0) ? -1 : bb_repo_update(&repo->base, entity); }
+static inline int Note_repo_remove(Note_repo_t *repo, const void *key)
+{ return (!repo || !key) ? -1 : bb_repo_remove(&repo->base, key); }
 
 static inline int Note_repo_find_by_pk(Note_repo_t *repo, Note *out, const char *key)
 { return (!repo || !out || !key) ? -1 : bb_repo_find_by_pk(&repo->base, out, key); }
