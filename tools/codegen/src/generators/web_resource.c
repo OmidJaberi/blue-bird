@@ -74,7 +74,201 @@ static unsigned int operations(bb_json_t *m, int *valid)
         if(mask&bit){*valid=0;return 0;} mask|=bit;
     } return mask;
 }
-static int render(bb_json_t *m,const char *path,text_buf_t *h,text_buf_t *c,text_buf_t *o)
+static int append_json_string(text_buf_t *b, const char *s)
+{
+    if (append(b, "\"")) return -1;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        char tmp[16];
+        switch (*p) {
+            case '"': if (append(b, "\\\"")) return -1; break;
+            case '\\': if (append(b, "\\\\")) return -1; break;
+            case '\b': if (append(b, "\\b")) return -1; break;
+            case '\f': if (append(b, "\\f")) return -1; break;
+            case '\n': if (append(b, "\\n")) return -1; break;
+            case '\r': if (append(b, "\\r")) return -1; break;
+            case '\t': if (append(b, "\\t")) return -1; break;
+            default:
+                if (*p < 0x20) { snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned int)*p); if (append(b, tmp)) return -1; }
+                else { tmp[0] = (char)*p; tmp[1] = '\0'; if (append(b, tmp)) return -1; }
+        }
+    }
+    return append(b, "\"");
+}
+
+static int append_openapi_schema(text_buf_t *o, bb_json_t *schema, int request_mode)
+{
+    bb_json_t *fields = bb_json_object_get_value(schema, "fields");
+    if (!fields || bb_json_get_type(fields) != BB_JSON_ARRAY) return -1;
+    if (append(o, "{\n        \"type\": \"object\",\n        \"properties\": {")) return -1;
+    int first = 1;
+    for (size_t i = 0; i < bb_json_get_size(fields); ++i) {
+        bb_json_t *f = bb_json_array_get_index(fields, (unsigned int)i);
+        bb_json_t *name_j = f ? bb_json_object_get_value(f, "name") : NULL;
+        bb_json_t *type_j = f ? bb_json_object_get_value(f, "type") : NULL;
+        if (!name_j || !type_j || bb_json_get_type(name_j) != BB_JSON_TEXT || bb_json_get_type(type_j) != BB_JSON_TEXT) return -1;
+        const char *field_name = bb_json_get_value_text(name_j);
+        const char *type = bb_json_get_value_text(type_j);
+        bb_json_t *ag = bb_json_object_get_value(f, "auto_generate");
+        int is_auto = ag && bb_json_get_type(ag) == BB_JSON_BOOL && bb_json_get_value_bool(ag);
+        if (request_mode && is_auto) continue;
+        if (!first && append(o, ",")) return -1;
+        first = 0;
+        if (append(o, "\n          ") || append_json_string(o, field_name) || append(o, ": {\"type\": ")) return -1;
+        if (strcmp(type, "int") == 0) {
+            if (append(o, "\"integer\", \"format\": \"int32\"")) return -1;
+        } else if (strcmp(type, "uuid") == 0) {
+            if (append(o, "\"string\", \"format\": \"uuid\"")) return -1;
+        } else if (strcmp(type, "blob") == 0) {
+            if (append(o, "\"string\", \"format\": \"byte\"")) return -1;
+        } else if (strcmp(type, "string") == 0) {
+            if (append(o, "\"string\"")) return -1;
+        } else return -1;
+        bb_json_t *v = bb_json_object_get_value(f, "min_length");
+        if (strcmp(type, "string") == 0 && v && bb_json_get_type(v) == BB_JSON_INT) {
+            char n[64]; snprintf(n, sizeof(n), ", \"minLength\": %lld", (long long)bb_json_get_value_integer(v));
+            if (append(o, n)) return -1;
+        }
+        v = bb_json_object_get_value(f, "max_length");
+        if (strcmp(type, "string") == 0 && v && bb_json_get_type(v) == BB_JSON_INT) {
+            char n[64]; snprintf(n, sizeof(n), ", \"maxLength\": %lld", (long long)bb_json_get_value_integer(v));
+            if (append(o, n)) return -1;
+        }
+        v = bb_json_object_get_value(f, "min");
+        if (strcmp(type, "int") == 0 && v && bb_json_get_type(v) == BB_JSON_INT) {
+            char n[64]; snprintf(n, sizeof(n), ", \"minimum\": %lld", (long long)bb_json_get_value_integer(v));
+            if (append(o, n)) return -1;
+        }
+        v = bb_json_object_get_value(f, "max");
+        if (strcmp(type, "int") == 0 && v && bb_json_get_type(v) == BB_JSON_INT) {
+            char n[64]; snprintf(n, sizeof(n), ", \"maximum\": %lld", (long long)bb_json_get_value_integer(v));
+            if (append(o, n)) return -1;
+        }
+        bb_json_t *default_value = bb_json_object_get_value(f, "default");
+        if (default_value) {
+            if (append(o, ", \"default\": ")) return -1;
+            if (bb_json_get_type(default_value) == BB_JSON_TEXT) {
+                if (append_json_string(o, bb_json_get_value_text(default_value))) return -1;
+            } else if (bb_json_get_type(default_value) == BB_JSON_INT) {
+                char number[64]; snprintf(number, sizeof(number), "%lld", (long long)bb_json_get_value_integer(default_value));
+                if (append(o, number)) return -1;
+            } else return -1;
+        }
+        if (append(o, "}")) return -1;
+    }
+    if (append(o, "\n        }")) return -1;
+    int first_required = 1;
+    for (size_t i = 0; i < bb_json_get_size(fields); ++i) {
+        bb_json_t *f = bb_json_array_get_index(fields, (unsigned int)i);
+        bb_json_t *name_j = f ? bb_json_object_get_value(f, "name") : NULL;
+        bb_json_t *req = f ? bb_json_object_get_value(f, "required") : NULL;
+        bb_json_t *def = f ? bb_json_object_get_value(f, "default") : NULL;
+        bb_json_t *ag = f ? bb_json_object_get_value(f, "auto_generate") : NULL;
+        if (!name_j || bb_json_get_type(name_j) != BB_JSON_TEXT) continue;
+        int required = req && bb_json_get_type(req) == BB_JSON_BOOL && bb_json_get_value_bool(req);
+        int is_auto = ag && bb_json_get_type(ag) == BB_JSON_BOOL && bb_json_get_value_bool(ag);
+        if (request_mode != 0 && (def || is_auto)) required = 0;
+        if (request_mode == 2) required = 0;
+        if (!required) continue;
+        if (first_required) { if (append(o, ",\n        \"required\": [")) return -1; }
+        else if (append(o, ", ")) return -1;
+        if (append_json_string(o, bb_json_get_value_text(name_j))) return -1;
+        first_required = 0;
+    }
+    if (!first_required && append(o, "]")) return -1;
+    return append(o, "\n      }");
+}
+
+static int append_id_parameter(text_buf_t *o, bb_json_t *schema)
+{
+    bb_json_t *fields = bb_json_object_get_value(schema, "fields");
+    const char *type = "string";
+    const char *format = NULL;
+    if (fields && bb_json_get_type(fields) == BB_JSON_ARRAY) {
+        for (size_t i = 0; i < bb_json_get_size(fields); ++i) {
+            bb_json_t *f = bb_json_array_get_index(fields, (unsigned int)i);
+            bb_json_t *pk = f ? bb_json_object_get_value(f, "primary_key") : NULL;
+            bb_json_t *tj = f ? bb_json_object_get_value(f, "type") : NULL;
+            if (pk && bb_json_get_type(pk) == BB_JSON_BOOL && bb_json_get_value_bool(pk) && tj && bb_json_get_type(tj) == BB_JSON_TEXT) {
+                const char *t = bb_json_get_value_text(tj);
+                if (strcmp(t, "int") == 0) { type = "integer"; format = "int32"; }
+                else if (strcmp(t, "uuid") == 0) { type = "string"; format = "uuid"; }
+                break;
+            }
+        }
+    }
+    if (append(o, ", \"parameters\": [{\"name\": \"id\", \"in\": \"path\", \"required\": true, \"schema\": {\"type\": ")) return -1;
+    if (append_json_string(o, type)) return -1;
+    if (format && (append(o, ", \"format\": ") || append_json_string(o, format))) return -1;
+    return append(o, "}}]");
+}
+
+static int append_operation(text_buf_t *o, const char *name, const char *operation,
+                            const char *method, bb_json_t *schema,
+                            int request_body, int response_array, int response_object,
+                            int has_id_parameter)
+{
+    const char *schema_name = bb_json_get_value_text(bb_json_object_get_value(schema, "name"));
+    char line[512];
+    if (!schema_name) return -1;
+    snprintf(line, sizeof(line), "\n      \"%s\": {\"operationId\": \"%s_%s\"", method, name, operation);
+    if (append(o, line)) return -1;
+    if (has_id_parameter && append_id_parameter(o, schema)) return -1;
+    if (request_body) {
+        const char *suffix = strcmp(operation, "create") == 0 ? "Create" : "Update";
+        char ref[256]; snprintf(ref, sizeof(ref), "#/components/schemas/%s%s", schema_name, suffix);
+        if (append(o, ", \"requestBody\": {\"required\": true, \"content\": {\"application/json\": {\"schema\": {\"$ref\": ") || append_json_string(o, ref) || append(o, "}}}}")) return -1;
+    }
+    if (append(o, ", \"responses\": {")) return -1;
+    if (response_array || response_object) {
+        char ref[256]; snprintf(ref, sizeof(ref), "#/components/schemas/%s", schema_name);
+        const char *success_code = strcmp(operation, "create") == 0 ? "201" : "200";
+        if (append(o, "\"") || append(o, success_code) || append(o, "\": {\"description\": \"Successful response\", \"content\": {\"application/json\": {\"schema\": {")) return -1;
+        if (response_array && append(o, "\"type\": \"array\", \"items\": {")) return -1;
+        if (append(o, "\"$ref\": ") || append_json_string(o, ref)) return -1;
+        if (response_array && append(o, "}")) return -1;
+        if (append(o, "}}}}")) return -1;
+    } else {
+        const char *code = strcmp(operation, "delete") == 0 ? "204" : "200";
+        if (append(o, "\"") || append(o, code) || append(o, "\": {\"description\": \"Success\"}")) return -1;
+    }
+    if (append(o, ", \"400\": {\"description\": \"Invalid request\"}, \"404\": {\"description\": \"Not found\"}, \"500\": {\"description\": \"Internal server error\"}}}")) return -1;
+    return 0;
+}
+
+static int render_openapi(text_buf_t *o, const char *name, const char *route,
+                          unsigned int ops, bb_json_t *schema)
+{
+    const char *schema_name = bb_json_get_value_text(bb_json_object_get_value(schema, "name"));
+    char endpoint[512], create_name[128], update_name[128];
+    if (!schema_name) return -1;
+    snprintf(create_name, sizeof(create_name), "%sCreate", schema_name);
+    snprintf(update_name, sizeof(update_name), "%sUpdate", schema_name);
+    char title[256];
+    snprintf(title, sizeof(title), "%s API", name);
+    if (append(o, "{\n  \"openapi\": \"3.0.3\",\n  \"info\": {\"title\": ") || append_json_string(o, title) || append(o, ", \"version\": \"1.0.0\"},\n  \"paths\": {")) return -1;
+    int first_path = 1;
+    for (int group = 0; group < 2; ++group) {
+        unsigned int mask = group == 0 ? (BB_WEB_OP_LIST | BB_WEB_OP_CREATE) : (BB_WEB_OP_GET | BB_WEB_OP_UPDATE | BB_WEB_OP_DELETE);
+        if (!(ops & mask)) continue;
+        snprintf(endpoint, sizeof(endpoint), group == 0 ? "%s" : "%s/{id}", route);
+        if (!first_path && append(o, ",")) return -1;
+        first_path = 0;
+        if (append(o, "\n    ") || append_json_string(o, endpoint) || append(o, ": {")) return -1;
+        int first_method = 1;
+        if (group == 0 && (ops & BB_WEB_OP_LIST)) { if (append_operation(o,name,"list","get",schema,0,1,0,0)) return -1; first_method = 0; }
+        if (group == 0 && (ops & BB_WEB_OP_CREATE)) { if (!first_method && append(o, ",")) return -1; if (append_operation(o,name,"create","post",schema,1,0,1,0)) return -1; }
+        if (group == 1 && (ops & BB_WEB_OP_GET)) { if (append_operation(o,name,"get","get",schema,0,0,1,1)) return -1; first_method = 0; }
+        if (group == 1 && (ops & BB_WEB_OP_UPDATE)) { if (!first_method && append(o, ",")) return -1; if (append_operation(o,name,"update","put",schema,1,0,1,1)) return -1; first_method = 0; }
+        if (group == 1 && (ops & BB_WEB_OP_DELETE)) { if (!first_method && append(o, ",")) return -1; if (append_operation(o,name,"delete","delete",schema,0,0,0,1)) return -1; }
+        if (append(o, "\n    }")) return -1;
+    }
+    if (append(o, "\n  },\n  \"components\": {\n    \"schemas\": {\n      ") || append_json_string(o, schema_name) || append(o, ": ") || append_openapi_schema(o, schema, 0) || append(o, ",\n      ")) return -1;
+    if (append_json_string(o, create_name) || append(o, ": ") || append_openapi_schema(o, schema, 1) || append(o, ",\n      ")) return -1;
+    if (append_json_string(o, update_name) || append(o, ": ") || append_openapi_schema(o, schema, 2)) return -1;
+    return append(o, "\n    }\n  }\n}\n");
+}
+
+static int render(bb_json_t *m,bb_json_t *schema_manifest,const char *path,text_buf_t *h,text_buf_t *c,text_buf_t *o)
 {
     (void)path;
     bb_json_t *nj=bb_json_object_get_value(m,"name"), *pj=bb_json_object_get_value(m,"path"), *sj=bb_json_object_get_value(m,"schema");
@@ -118,55 +312,58 @@ static int render(bb_json_t *m,const char *path,text_buf_t *h,text_buf_t *c,text
         snprintf(line,sizeof(line),"    bb_server_add_route(server, \"%s\", \"%s\", %s_%s_handler);\n",method,endpoint,name,defs[i].op);if(append(c,line))return -1;
     }
     if(append(c,"}\n"))return -1;
-    if(append(o,"{\n  \"openapi\": \"3.0.3\",\n  \"info\": {\"title\": \""))return -1;
-    if(append(o,name)||append(o," API\", \"version\": \"1.0.0\"},\n  \"paths\": {\n"))return -1;
-    int first_path=1;
-    for (int group=0; group<2; ++group) {
-        unsigned int group_mask = group == 0 ? (BB_WEB_OP_LIST|BB_WEB_OP_CREATE) : (BB_WEB_OP_GET|BB_WEB_OP_UPDATE|BB_WEB_OP_DELETE);
-        if (!(ops & group_mask)) continue;
-        char endpoint[512];
-        if (group == 0) snprintf(endpoint,sizeof(endpoint),"%s",route);
-        else snprintf(endpoint,sizeof(endpoint),"%s/{id}",route);
-        if (!first_path && append(o,",\n")) return -1;
-        first_path=0;
-        snprintf(line,sizeof(line),"    \"%s\": {",endpoint);
-        if (append(o,line)) return -1;
-        int first_method=1;
-        for (size_t i=0;i<5;i++) {
-            if (!(ops & defs[i].bit)) continue;
-            if ((group==0 && i>=2) || (group==1 && i<2)) continue;
-            const char *method=i==0?"get":i==1?"post":i==2?"get":i==3?"put":"delete";
-            if (!first_method && append(o,", ")) return -1;
-            first_method=0;
-            snprintf(line,sizeof(line),"\"%s\": {\"operationId\": \"%s_%s\", \"responses\": {\"200\": {\"description\": \"Success\"}}}",method,name,defs[i].op);
-            if (append(o,line)) return -1;
+    if (schema_manifest)
+        return render_openapi(o, name, route, ops, schema_manifest);
+    char title[256];
+    snprintf(title, sizeof(title), "%s API", name);
+    if (append(o, "{\n  \"openapi\": \"3.0.3\",\n  \"info\": {\"title\": ") || append_json_string(o, title) || append(o, ", \"version\": \"1.0.0\"},\n  \"paths\": {")) return -1;
+    int first_path = 1;
+    for (int group = 0; group < 2; ++group) {
+        unsigned int mask = group == 0 ? (BB_WEB_OP_LIST|BB_WEB_OP_CREATE) : (BB_WEB_OP_GET|BB_WEB_OP_UPDATE|BB_WEB_OP_DELETE);
+        if (!(ops & mask)) continue;
+        char endpoint[512]; snprintf(endpoint, sizeof(endpoint), group == 0 ? "%s" : "%s/{id}", route);
+        if (!first_path && append(o, ",")) return -1;
+        first_path = 0;
+        if (append(o, "\n    ") || append_json_string(o, endpoint) || append(o, ": {")) return -1;
+        int first = 1;
+        for (size_t i = 0; i < 5; ++i) {
+            if (!(ops & defs[i].bit) || (group == 0 && i >= 2) || (group == 1 && i < 2)) continue;
+            if (!first && append(o, ",")) return -1;
+            first = 0;
+            const char *method = i == 0 || i == 2 ? "get" : i == 1 ? "post" : i == 3 ? "put" : "delete";
+            snprintf(line, sizeof(line), "\n      \"%s\": {\"operationId\": \"%s_%s\", \"responses\": {\"200\": {\"description\": \"Success\"}}}", method, name, defs[i].op);
+            if (append(o, line)) return -1;
         }
-        if (append(o,"}")) return -1;
+        if (append(o, "\n    }")) return -1;
     }
-    return append(o,"\n  }\n}\n");
+    return append(o, "\n  }\n}\n");
 }
 static int paths(const char *out,const char *name,char *h,char *c,char *o)
 {
     int a=snprintf(h,1024,"%s/%s_resource.generated.h",out,name), b=snprintf(c,1024,"%s/%s_resource.generated.c",out,name), d=snprintf(o,1024,"%s/%s.openapi.generated.json",out,name);
     return a<0||a>=1024||b<0||b>=1024||d<0||d>=1024?-1:0;
 }
-static int generate(bb_json_t *m,const char *mp,const char *out)
+static int generate_with_schema(bb_json_t *m,bb_json_t *schema,const char *mp,const char *out)
 {
     text_buf_t h={0},c={0},o={0}; bb_json_t *n=bb_json_object_get_value(m,"name"); const char *name=n?bb_json_get_value_text(n):"resource";
-    if(render(m,mp,&h,&c,&o))goto fail;
+    if(render(m,schema,mp,&h,&c,&o))goto fail;
     char hp[1024],cp[1024],op[1024]; if(paths(out,name,hp,cp,op))goto fail; bb_mkdir(out);
     if(write_file(hp,h.data)||write_file(cp,c.data)||write_file(op,o.data))goto fail;
     printf("bb-codegen: wrote %s, %s, %s\n",hp,cp,op); free(h.data);free(c.data);free(o.data);return 0;
 fail: free(h.data);free(c.data);free(o.data);return 1;
 }
-static int check(bb_json_t *m,const char *mp,const char *out)
+static int check_with_schema(bb_json_t *m,bb_json_t *schema,const char *mp,const char *out)
 {
     text_buf_t h={0},c={0},o={0}; bb_json_t *n=bb_json_object_get_value(m,"name"); const char *name=n?bb_json_get_value_text(n):"resource";
-    if(render(m,mp,&h,&c,&o))goto fail;
+    if(render(m,schema,mp,&h,&c,&o))goto fail;
     char hp[1024],cp[1024],op[1024]; if(paths(out,name,hp,cp,op))goto fail;
     const char *expected[]={h.data,c.data,o.data}; const char *files[]={hp,cp,op}; int stale=0;
     for(int i=0;i<3;i++){char *actual=NULL;if(read_file(files[i],&actual)||!text_equal(expected[i],actual)){fprintf(stderr,"bb-codegen: STALE (or missing): %s\n",files[i]);stale=1;}free(actual);}
     free(h.data);free(c.data);free(o.data);return stale;
 fail:free(h.data);free(c.data);free(o.data);return 1;
 }
+static int generate(bb_json_t *m,const char *mp,const char *out) { return generate_with_schema(m, NULL, mp, out); }
+static int check(bb_json_t *m,const char *mp,const char *out) { return check_with_schema(m, NULL, mp, out); }
+int bb_codegen_web_resource_generate_project(bb_json_t *m, bb_json_t *schema, const char *mp, const char *out) { return schema ? generate_with_schema(m, schema, mp, out) : 1; }
+int bb_codegen_web_resource_check_project(bb_json_t *m, bb_json_t *schema, const char *mp, const char *out) { return schema ? check_with_schema(m, schema, mp, out) : 1; }
 const bb_codegen_generator_t bb_codegen_web_resource_generator={.generate=generate,.check=check};

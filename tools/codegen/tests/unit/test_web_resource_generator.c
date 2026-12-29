@@ -42,6 +42,44 @@ static void test_generate_and_check(void)
     BB_ASSERT(strstr(o,"TaskResource_delete")!=NULL);
     free(h);free(c);free(o);bb_json_destroy(m);
 }
+
+static bb_json_t *task_schema_manifest(void)
+{
+    return BB_JSON(OBJ(
+        KEY("version", INTV(1)), KEY("kind", TEXTV("persist.schema")),
+        KEY("name", TEXTV("Task")), KEY("table", TEXTV("tasks")),
+        KEY("fields", ARR(
+            OBJ(KEY("name", TEXTV("id")), KEY("type", TEXTV("uuid")), KEY("primary_key", BOOLV(1)), KEY("auto_generate", BOOLV(1))),
+            OBJ(KEY("name", TEXTV("name")), KEY("type", TEXTV("string")), KEY("size", INTV(64)), KEY("required", BOOLV(1)), KEY("min_length", INTV(3)), KEY("max_length", INTV(63))),
+            OBJ(KEY("name", TEXTV("status")), KEY("type", TEXTV("string")), KEY("size", INTV(24)), KEY("default", TEXTV("todo"))),
+            OBJ(KEY("name", TEXTV("priority")), KEY("type", TEXTV("int")), KEY("min", INTV(1)), KEY("max", INTV(5)))
+        ))
+    ));
+}
+
+static void test_schema_aware_openapi(void)
+{
+    bb_json_t *m = resource_manifest();
+    bb_json_t *schema = task_schema_manifest();
+    BB_ASSERT(bb_codegen_web_resource_generate_project(m, schema, "task.resource.json", "test_web_resource_schema_out") == 0);
+    char *o = read_all("test_web_resource_schema_out/TaskResource.openapi.generated.json");
+    BB_ASSERT(strstr(o, "TaskCreate") != NULL);
+    BB_ASSERT(strstr(o, "TaskUpdate") != NULL);
+    BB_ASSERT(strstr(o, "minLength\": 3") != NULL);
+    BB_ASSERT(strstr(o, "maximum\": 5") != NULL);
+    BB_ASSERT(strstr(o, "default\": \"todo\"") != NULL);
+    BB_ASSERT(strstr(o, "format\": \"uuid\"") != NULL);
+    BB_ASSERT(strstr(o, "\"required\": [\"name\"]") != NULL);
+    BB_ASSERT(strstr(o, "TaskResource_update") != NULL);
+    char *update = strstr(o, "\"TaskUpdate\"");
+    BB_ASSERT(update != NULL);
+    BB_ASSERT(strstr(update, "\"required\"") == NULL);
+    BB_ASSERT(strstr(o, "\"204\"") != NULL);
+    free(o);
+    bb_json_destroy(schema);
+    bb_json_destroy(m);
+}
+
 static void test_rejects_unsafe_path(void)
 {
     bb_json_t *m=resource_manifest();
@@ -55,6 +93,7 @@ int main(void)
 {
     puts("Running web resource generator tests...");
     test_generate_and_check();
+    test_schema_aware_openapi();
     test_rejects_unsafe_path();
     puts("All web resource generator tests passed!");
     return 0;

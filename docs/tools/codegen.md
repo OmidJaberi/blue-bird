@@ -2,14 +2,13 @@
 
 `bb-codegen` turns small JSON manifests into generated C code. It generates
 Persist schemas (a struct + `bb_field_t[]` + `bb_schema_t`) and web resource
-scaffolding (HTTP route registration, handler hooks, and OpenAPI output).
+scaffolding (HTTP route registration, handler hooks, and schema-aware OpenAPI output).
 
 It's built to be a **universal manifest tool**, not a persist-only script:
 every manifest carries a `"kind"` field, and each kind is handled by an
-independent generator registered with the tool's core. `persist.schema` is
-the only kind that exists right now, but the loader/dispatcher has no
-persist-specific knowledge in it — new manifest kinds plug in through the
-generator registry.
+independent generator registered with the tool's core. `persist.schema` and `web.resource` are currently supported; the
+loader/dispatcher remains kind-agnostic, and new manifest kinds plug in through
+the generator registry.
 
 ---
 
@@ -207,7 +206,8 @@ The generator writes:
 - `<Name>_resource.generated.h` — handler-hook declarations and a route
   registration function.
 - `<Name>_resource.generated.c` — `bb_server_add_route()` registrations.
-- `<Name>.openapi.generated.json` — an OpenAPI 3.0.3 path document.
+- `<Name>.openapi.generated.json` — an OpenAPI 3.0.3 document with schema-derived
+  component models, request bodies, response models, and typed `{id}` parameters.
 
 The handler hooks are application-owned. The generated resource header
 includes the referenced schema header and supplies typed repository adapters
@@ -226,4 +226,15 @@ bb-codegen check --out generated schemas/task.schema.json schemas/task.resource.
 ```
 
 Project preflight also resolves each `web.resource.schema` reference to a
-`persist.schema` manifest before dispatching generators.
+`persist.schema` manifest before dispatching generators. The OpenAPI document
+contains a response model named after the schema plus `<Schema>Create` and
+`<Schema>Update` request models. It maps `int` to `integer/int32`, `uuid` to
+`string/uuid`, `blob` to `string/byte`, and `string` to `string`; supported
+`min`, `max`, `min_length`, and `max_length` constraints become OpenAPI schema
+constraints and supported field defaults. Create requests omit auto-generated fields and mark required fields without
+defaults as required. Non-generated primary keys remain part of the create
+request model. Update request properties
+are optional. Item operations use the primary-key field type for their `id`
+path parameter. The generated OpenAPI is a contract description only: handlers
+remain responsible for enforcing authorization and validating/serializing
+incoming HTTP payloads.

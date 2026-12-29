@@ -77,10 +77,28 @@ int main(int argc, char **argv)
 
     int failures = 0;
 
-    for (int i = 4; i < argc; i++)
+    for (size_t i = 0; i < project->count; ++i)
     {
-        if (bb_codegen_run(argv[i], out_dir, check_only) != 0)
-            failures++;
+        bb_codegen_ir_manifest_t *entry = &project->manifests[i];
+        int rc;
+        if (strcmp(entry->kind, "web.resource") == 0)
+        {
+            if (entry->dependency_count == 0 || entry->dependencies[0] >= project->count)
+            {
+                fprintf(stderr, "bb-codegen: %s: unresolved schema dependency\n", entry->path);
+                failures++;
+                continue;
+            }
+            bb_json_t *schema = project->manifests[entry->dependencies[0]].manifest;
+            rc = check_only
+                ? bb_codegen_web_resource_check_project(entry->manifest, schema, entry->path, out_dir)
+                : bb_codegen_web_resource_generate_project(entry->manifest, schema, entry->path, out_dir);
+        }
+        else
+        {
+            rc = bb_codegen_run(entry->path, out_dir, check_only);
+        }
+        if (rc != 0) failures++;
     }
 
     bb_codegen_project_destroy(project);
