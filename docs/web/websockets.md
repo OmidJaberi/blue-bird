@@ -253,6 +253,8 @@ bb_websocket_set_close_timeout(ws, 2000);        // one session
 bb_server_set_websocket_close_timeout(server, 2000); // sessions opened by a server afterwards
 ```
 
+Over WSS the connection is shut down cleanly once the handshake completes: the TLS `close_notify` is delivered even through a full send buffer (see [TLS](tls.md#shutdown--cleanup)).
+
 `bb_server_shutdown()` sends every session a Close (1001) and waits for the answers,
 so a shutdown with live WebSocket sessions finishes as soon as the peers have replied,
 or when the close timeout or the shutdown grace period runs out, whichever is first.

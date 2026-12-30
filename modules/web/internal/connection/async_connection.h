@@ -26,6 +26,8 @@ typedef struct {
 typedef bb_read_status_t (*bb_read_step_fn)(void *userdata);
 typedef void (*bb_read_error_fn)(bb_error_t err, void *userdata);
 
+typedef struct bb_async_shutdown bb_async_shutdown_t;
+
 typedef struct bb_async_connection {
     bb_runtime_t *runtime;
     bb_connection_t *connection;
@@ -62,6 +64,11 @@ typedef struct bb_async_connection {
     bb_async_close_fn disconnect;
     void *disconnect_userdata;
 
+    /* Non-NULL while a graceful transport shutdown is waiting on the socket
+     * (see bb_async_connection_shutdown). */
+    bb_async_shutdown_t *shutdown;
+    bool released;   /* the owner gave the connection up (bb_async_connection_release) */
+
 } bb_async_connection_t;
 
 bb_async_connection_t *bb_async_connection_create(bb_runtime_t *runtime);
@@ -88,6 +95,30 @@ bb_async_connection_t *bb_async_connection_connect(bb_runtime_t *runtime, const 
  * callback is not invoked with application data until the handshake succeeds.
  */
 void bb_async_connection_close(bb_async_connection_t *async_conn);
+
+/*
+ * Graceful close. Stops the owner's read/write tasks, then finishes the
+ * transport-level shutdown before closing: for TLS that is the close_notify
+ * exchange, driven by socket readiness so a full send buffer or a slow peer
+ * neither loses the alert nor blocks the loop. The connection is closed -- and
+ * the disconnect callback runs, exactly as for bb_async_connection_close() --
+ * when the exchange completes, the peer turns out to be gone, or `timeout_ms`
+ * passes, whichever comes first. Plain TCP closes at once.
+ *
+ * Unsent data in the write buffer is dropped: flush before calling. Calling
+ * bb_async_connection_close() or _destroy() meanwhile aborts the shutdown and
+ * closes immediately.
+ */
+void bb_async_connection_shutdown(bb_async_connection_t *async_conn, uint32_t timeout_ms);
+
+/*
+ * Like bb_async_connection_shutdown(), for an owner that is done with the
+ * connection: ownership passes to the runtime, the disconnect callback is
+ * dropped, and the connection frees itself when the shutdown ends (or the
+ * runtime is destroyed). The pointer must not be used afterwards. Plain TCP is
+ * simply destroyed.
+ */
+void bb_async_connection_release(bb_async_connection_t *async_conn, uint32_t timeout_ms);
 
 bb_error_t bb_async_connection_create_write_task(bb_async_connection_t *async_conn, bb_async_callback_t success, bb_async_callback_t failure, void *userdata);
 bb_error_t bb_async_connection_create_read_task(bb_async_connection_t *async_conn, bb_read_step_fn read_step, bb_read_error_fn read_error, void *userdata);

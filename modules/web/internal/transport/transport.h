@@ -39,8 +39,13 @@ typedef struct {
     bb_transport_status_t (*read)(bb_transport_t *transport, void *buffer, size_t capacity, size_t *bytes_read);
     bb_transport_status_t (*write)(bb_transport_t *transport, const void *buffer, size_t length, size_t *bytes_written);
 
-    /* Optional. NULL means "nothing to do, always succeeds". Called
-     * best-effort and non-blocking; callers must not loop on it. */
+    /* Optional. NULL means "nothing to do, always succeeds".
+     *
+     * A non-blocking step of the transport-level shutdown (for TLS: the
+     * close_notify exchange). OK means finished. WANT_WRITE / WANT_READ mean
+     * "call me again once the socket is writable / readable"; callers that
+     * cannot wait (bb_connection_destroy) simply ignore that and close.
+     * CLOSED means the peer is already gone, ERROR is fatal. */
     bb_transport_status_t (*shutdown)(bb_transport_t *transport);
 
     /* Mandatory. Must free `transport` itself. Must never close `fd` --

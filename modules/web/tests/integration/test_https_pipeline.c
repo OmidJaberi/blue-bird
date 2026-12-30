@@ -77,6 +77,23 @@ static bb_error_t large_response_handler(bb_request_t *req, bb_response_t *res)
     return BB_SUCCESS();
 }
 
+/* More than the kernel will buffer for a client that is not reading, so the
+ * server finishes writing with its send buffer full. */
+enum { HUGE_BODY_SIZE = 8 * 1024 * 1024 };
+
+static bb_error_t huge_response_handler(bb_request_t *req, bb_response_t *res)
+{
+    (void) req;
+    char *body = malloc(HUGE_BODY_SIZE + 1);
+    BB_ASSERT(body != NULL);
+    memset(body, 'z', HUGE_BODY_SIZE);
+    body[HUGE_BODY_SIZE] = '\0';
+    bb_response_set_header(res, "Content-Type", "text/plain");
+    bb_response_set_body(res, body);
+    free(body);
+    return BB_SUCCESS();
+}
+
 static bb_error_t ws_echo_handler(bb_websocket_t *ws, const bb_ws_message_t *msg)
 {
     if (bb_ws_message_get_type(msg) == BB_WS_MESSAGE_TEXT)
@@ -104,6 +121,7 @@ static void *server_thread(void *arg)
     bb_server_add_route(server, "GET", "/", root_handler);
     bb_server_add_route(server, "POST", "/echo", echo_body_handler);
     bb_server_add_route(server, "GET", "/large", large_response_handler);
+    bb_server_add_route(server, "GET", "/huge", huge_response_handler);
     bb_server_add_websocket(server, "/ws", ws_echo_handler);
 
     bb_server_start(server);
@@ -342,6 +360,110 @@ static void https_large_response_test(void)
 }
 
 /* Reads until `needle` has arrived (or the peer ends the session). */
+/* Reads until the TLS stream ends and reports how: the peer must say goodbye with a
+ * close_notify (SSL_ERROR_ZERO_RETURN), not just drop the TCP connection. */
+static size_t _ssl_read_to_end(SSL *ssl, int *final_error)
+{
+    static char chunk[64 * 1024];
+    size_t total = 0;
+
+    for (;;)
+    {
+        int n = SSL_read(ssl, chunk, (int)sizeof(chunk));
+        if (n <= 0)
+        {
+            *final_error = SSL_get_error(ssl, n);
+            return total;
+        }
+        total += (size_t)n;
+    }
+}
+
+static void https_close_notify_after_huge_response_test(void)
+{
+    printf("\tTesting a huge Connection: close response to a slow reader ends with a close_notify...\n");
+
+    SSL_CTX *ctx = _test_client_ctx();
+    bb_socket_t fd = _connect_tcp();
+
+    /* Small enough that the server's backlog cannot hide in the receive window,
+     * large enough that the transfer is not throttled to a crawl afterwards. */
+    int small = 64 * 1024;
+    BB_ASSERT(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char *)&small, sizeof(small)) == 0);
+
+    SSL *ssl = _tls_connect(fd, ctx);
+
+    const char *req = "GET /huge HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    _ssl_send_all(ssl, req, strlen(req));
+
+    /* Not reading: the server's socket buffers fill and its write has to wait for
+     * the client. (Whether the alert then fits depends on timing, so this is an
+     * end-to-end regression check; the full-buffer case itself is covered
+     * deterministically by test_tls_shutdown.c and test_async_shutdown.c.) */
+    bb_usleep(500000);
+
+    int final_error = SSL_ERROR_NONE;
+    size_t total = _ssl_read_to_end(ssl, &final_error);
+
+    BB_ASSERT(total > (size_t)HUGE_BODY_SIZE);               /* every byte arrived */
+    BB_ASSERT(final_error == SSL_ERROR_ZERO_RETURN);          /* and the stream ended with a close_notify */
+
+    SSL_free(ssl);
+    bb_socket_close(fd);
+    SSL_CTX_free(ctx);
+}
+
+static void wss_close_handshake_ends_with_close_notify_test(void)
+{
+    printf("\tTesting a WSS closing handshake ends with a TLS close_notify...\n");
+
+    SSL_CTX *ctx = _test_client_ctx();
+    bb_socket_t fd = _connect_tcp();
+    SSL *ssl = _tls_connect(fd, ctx);
+
+    const char *upgrade =
+        "GET /ws HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "\r\n";
+    _ssl_send_all(ssl, upgrade, strlen(upgrade));
+
+    char head[1024];
+    int hn = SSL_read(ssl, head, sizeof(head) - 1);
+    BB_ASSERT(hn > 0);
+    head[hn] = '\0';
+    BB_ASSERT(strstr(head, "101") != NULL);
+
+    /* Masked Close, status 1000. */
+    const uint8_t mask[4] = {0x12, 0x34, 0x56, 0x78};
+    uint8_t close_frame[8] = {0x88, 0x80 | 2, mask[0], mask[1], mask[2], mask[3],
+                              (uint8_t)(0x03 ^ mask[0]), (uint8_t)(0xE8 ^ mask[1])};
+    _ssl_send_all(ssl, (const char *)close_frame, sizeof(close_frame));
+
+    /* The server echoes the Close... */
+    uint8_t echo[8];
+    size_t got = 0;
+    while (got < 4)
+    {
+        int n = SSL_read(ssl, echo + got, (int)(sizeof(echo) - got));
+        BB_ASSERT(n > 0);
+        got += (size_t)n;
+    }
+    BB_ASSERT(echo[0] == 0x88 && echo[1] == 2 && echo[2] == 0x03 && echo[3] == 0xE8);
+
+    /* ...and then closes the TLS session properly. */
+    int final_error = SSL_ERROR_NONE;
+    BB_ASSERT(_ssl_read_to_end(ssl, &final_error) == 0);
+    BB_ASSERT(final_error == SSL_ERROR_ZERO_RETURN);
+
+    SSL_free(ssl);
+    bb_socket_close(fd);
+    SSL_CTX_free(ctx);
+}
+
 static size_t _ssl_read_until(SSL *ssl, char *buf, size_t capacity, const char *needle)
 {
     size_t total = 0;
@@ -612,9 +734,11 @@ int main(void)
     https_get_test();
     https_post_body_test();
     https_large_response_test();
+    https_close_notify_after_huge_response_test();
     https_multiple_requests_one_connection_test();
     https_parser_error_test();
     wss_echo_test();
+    wss_close_handshake_ends_with_close_notify_test();
     wss_bb_websocket_client_test();
 
     printf("HTTPS/WSS integration tests passed.\n");

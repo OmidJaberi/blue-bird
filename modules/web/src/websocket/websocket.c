@@ -1617,9 +1617,12 @@ static void _bb_ws_maybe_finish_close(bb_websocket_t *ws)
         return; /* still waiting for the peer's Close, until the deadline */
     }
 
+    /* Clean transport shutdown (for TLS: our close_notify, delivered even through
+     * a full send buffer) before the connection goes. The same deadline that
+     * bounds the handshake bounds this, and a timeout still closes at once. */
     if (ws->async_conn)
     {
-        bb_async_connection_close(ws->async_conn);
+        bb_async_connection_shutdown(ws->async_conn, ws->close_timeout_ms ? ws->close_timeout_ms : BB_WS_DEFAULT_CLOSE_TIMEOUT_MS);
     }
 }
 

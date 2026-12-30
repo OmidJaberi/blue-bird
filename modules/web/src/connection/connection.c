@@ -94,6 +94,16 @@ void bb_connection_destroy(bb_connection_t *connection)
     free(connection);
 }
 
+bb_transport_status_t bb_connection_shutdown_step(bb_connection_t *connection)
+{
+    if (!connection || !connection->transport)
+    {
+        return BB_TRANSPORT_OK;
+    }
+
+    return bb_transport_shutdown(connection->transport);
+}
+
 int bb_connection_buffer_add(bb_connection_t *connection, char *buffer, size_t length)
 {
     if (!connection)

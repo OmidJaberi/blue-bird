@@ -299,7 +299,39 @@ Blue-Bird's existing output-buffering/backpressure mechanism remains authoritati
 
 ## Shutdown & Cleanup
 
-Connection teardown always releases the transport (`SSL *`), the socket, and connection buffers, in that order, regardless of which transport was in use. TLS shutdown (`SSL_shutdown()`) is attempted best-effort and non-blocking — Blue-Bird does not loop waiting for the peer's `close_notify` before releasing the connection.
+Connection teardown always releases the transport (`SSL *`), the socket, and connection buffers, in that order, regardless of which transport was in use.
+
+### Graceful shutdown (`close_notify`)
+
+A TLS session is ended by exchanging `close_notify` alerts, so a peer can tell an orderly close from a truncated stream. The transport's shutdown is a non-blocking *step* that can be repeated whenever the socket reports the readiness the previous step asked for:
+
+| Status | Meaning |
+|--------|---------|
+| `BB_TRANSPORT_OK` | Both alerts exchanged, or there was no established session to close. |
+| `BB_TRANSPORT_WANT_WRITE` | Our alert is only partly written (the send buffer is full): retry when the socket is writable. |
+| `BB_TRANSPORT_WANT_READ` | Our alert is out; the peer's has not arrived yet. |
+| `BB_TRANSPORT_CLOSED` | The peer is already gone (reset or EOF): nothing more can be exchanged. |
+| `BB_TRANSPORT_ERROR` | Fatal. |
+
+While waiting for the peer's alert, application data it sends in the meantime is read and discarded (`SSL_read()` is used for that phase, because OpenSSL 3's `SSL_shutdown()` fails on such data). `SSL_shutdown()` is never called after a fatal error.
+
+The async connection layer drives these steps with two helpers:
+
+- `bb_async_connection_shutdown(conn, timeout_ms)` stops the owner's read/write tasks, runs the steps as the socket becomes ready, and closes the connection when the exchange completes, the peer turns out to be gone, or `timeout_ms` passes. The disconnect callback then runs exactly as for `bb_async_connection_close()`.
+- `bb_async_connection_release(conn, timeout_ms)` does the same for an owner that is finished with the connection: ownership passes to the runtime, which frees it when the shutdown ends (or when the runtime is destroyed).
+
+On plain TCP both close immediately. Unsent data in the write buffer is not flushed by either: write first, then shut down. Calling `bb_async_connection_close()` or `_destroy()` during a shutdown aborts it and closes at once.
+
+Used by:
+
+- WebSocket sessions, after the closing handshake completes (including WSS), bounded by the session's close timeout.
+- The HTTP server, when it is finished with a connection (`Connection: close`, idle timeouts, shutdown drain); the wait is limited to one second.
+
+Forced teardown (server or runtime destruction, protocol failures where the transport is unusable) still closes at once, with a single best-effort `SSL_shutdown()`.
+
+### Peers that hang up without `close_notify`
+
+Many clients simply close the TCP connection. OpenSSL 3 reports that as a protocol error (`unexpected EOF while reading`); Blue-Bird treats it as a closed connection, the same as an abrupt EOF on OpenSSL 1.1.
 
 ---
 

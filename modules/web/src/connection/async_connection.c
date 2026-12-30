@@ -181,6 +181,290 @@ bb_async_connection_t *bb_async_connection_connect(bb_runtime_t *runtime, const 
     return async_conn;
 }
 
+
+/* --------------------------------------------------------------------- */
+/* Graceful shutdown                                                     */
+/* --------------------------------------------------------------------- */
+
+/*
+ * The shutdown waits on up to two runtime tasks: a one-shot watcher for the
+ * readiness the transport asked for, and a deadline timer. Their cleanup
+ * callbacks must be able to run in any order and after the connection object
+ * is gone (runtime teardown, a destroy mid-shutdown), so they only ever touch
+ * this small reference-counted record, never the connection itself. The record
+ * is shared by the connection (one reference) and each live task.
+ */
+struct bb_async_shutdown {
+    bb_async_connection_t *async_conn;   /* NULL once detached from the connection */
+    bb_task_t *watcher;
+    bb_task_t *timer;
+    bool release;                        /* the owner gave the connection up */
+    int refs;
+};
+
+static void _bb_shutdown_unref(bb_async_shutdown_t *s)
+{
+    if (--s->refs == 0)
+    {
+        free(s);
+    }
+}
+
+/* Aborts a shutdown in progress (if any); cleanups clear the task pointers. */
+static void _bb_async_shutdown_cancel(bb_async_connection_t *async_conn)
+{
+    bb_async_shutdown_t *s = async_conn->shutdown;
+
+    if (!s)
+    {
+        return;
+    }
+
+    async_conn->shutdown = NULL;
+    s->async_conn = NULL;
+
+    if (s->watcher)
+    {
+        bb_runtime_cancel_task(async_conn->runtime, s->watcher);
+    }
+    if (s->timer)
+    {
+        bb_runtime_cancel_task(async_conn->runtime, s->timer);
+    }
+
+    _bb_shutdown_unref(s);   /* the connection's reference */
+}
+
+static void _bb_async_shutdown_finish(bb_async_connection_t *async_conn, bool release)
+{
+    _bb_async_shutdown_cancel(async_conn);
+
+    if (release)
+    {
+        bb_async_connection_destroy(async_conn);
+    }
+    else
+    {
+        bb_async_connection_close(async_conn);
+    }
+}
+
+static void _bb_shutdown_watch_cleanup(bb_task_t *task, void *userdata, bb_task_result_t result)
+{
+    (void) result;
+    bb_async_shutdown_t *s = userdata;
+
+    if (s->watcher == task)    /* a newer watcher may already have replaced it */
+    {
+        s->watcher = NULL;
+    }
+    _bb_shutdown_unref(s);
+}
+
+static void _bb_shutdown_timer_cleanup(bb_task_t *task, void *userdata, bb_task_result_t result)
+{
+    bb_async_shutdown_t *s = userdata;
+
+    if (s->timer == task)
+    {
+        s->timer = NULL;
+    }
+
+    /* The runtime is going away while a released connection is still waiting:
+     * nobody else will ever free it. */
+    if (result == BB_TASK_RES_SHUTDOWN && s->async_conn && s->release)
+    {
+        bb_async_connection_t *async_conn = s->async_conn;
+
+        _bb_async_shutdown_cancel(async_conn);
+        bb_async_connection_destroy(async_conn);
+    }
+
+    _bb_shutdown_unref(s);
+}
+
+static void _bb_shutdown_deadline(bb_task_t *task, void *userdata)
+{
+    (void) task;
+    bb_async_shutdown_t *s = userdata;
+
+    if (s->async_conn)
+    {
+        _bb_async_shutdown_finish(s->async_conn, s->release);
+    }
+}
+
+static void _bb_async_shutdown_step(bb_async_shutdown_t *s);
+
+static void _bb_shutdown_ready(bb_task_t *task, void *userdata)
+{
+    (void) task;
+    bb_async_shutdown_t *s = userdata;
+
+    if (s->async_conn)
+    {
+        _bb_async_shutdown_step(s);
+    }
+}
+
+/* Runs the transport's shutdown step; waits for the socket if it asks to. */
+static void _bb_async_shutdown_step(bb_async_shutdown_t *s)
+{
+    bb_async_connection_t *async_conn = s->async_conn;
+    bool release = s->release;
+
+    bb_transport_status_t status = bb_connection_shutdown_step(async_conn->connection);
+    int events = 0;
+
+    if (status == BB_TRANSPORT_WANT_WRITE)
+    {
+        events = BB_EVENT_WRITE;
+    }
+    else if (status == BB_TRANSPORT_WANT_READ)
+    {
+        events = BB_EVENT_READ;
+    }
+
+    if (events != 0)
+    {
+        bb_task_t *watcher = bb_runtime_watch_fd_ex(async_conn->runtime, async_conn->connection->fd, events, BB_WATCH_ONESHOT, &(bb_task_config_t) {
+            .run = _bb_shutdown_ready,
+            .cleanup = _bb_shutdown_watch_cleanup,
+            .userdata = s
+        });
+
+        if (watcher)
+        {
+            s->refs++;
+            s->watcher = watcher;
+            return;
+        }
+        /* Cannot wait: close with what has been done so far. */
+    }
+
+    _bb_async_shutdown_finish(async_conn, release);
+}
+
+static void _bb_async_shutdown_begin(bb_async_connection_t *async_conn, uint32_t timeout_ms, bool release)
+{
+    if (!async_conn)
+    {
+        return;
+    }
+
+    /* A released connection never talks to its former owner again. */
+    if (release)
+    {
+        async_conn->disconnect = NULL;
+        async_conn->disconnect_userdata = NULL;
+    }
+
+    if (async_conn->shutdown)
+    {
+        /* Already under way; a later release just takes over the ownership. */
+        if (release)
+        {
+            async_conn->shutdown->release = true;
+            async_conn->released = true;
+            async_conn->disconnect = NULL;
+            async_conn->disconnect_userdata = NULL;
+        }
+        return;
+    }
+
+    if (async_conn->disconnected || async_conn->destroy_pending || !async_conn->connection)
+    {
+        if (release)
+        {
+            bb_async_connection_destroy(async_conn);
+        }
+        return;
+    }
+
+    /* First attempt right away: plain TCP, a handshake that never finished, a
+     * peer that is already gone and an idle TLS socket all end here with no
+     * event-loop work at all. */
+    bb_transport_status_t status = bb_connection_shutdown_step(async_conn->connection);
+
+    if (status != BB_TRANSPORT_WANT_WRITE && status != BB_TRANSPORT_WANT_READ)
+    {
+        if (release)
+        {
+            bb_async_connection_destroy(async_conn);
+        }
+        else
+        {
+            bb_async_connection_close(async_conn);
+        }
+        return;
+    }
+
+    bb_async_shutdown_t *s = calloc(1, sizeof(*s));
+
+    if (s)
+    {
+        s->async_conn = async_conn;
+        s->release = release;
+        s->refs = 1;
+
+        s->timer = bb_runtime_set_timeout_ex(async_conn->runtime, timeout_ms, &(bb_task_config_t) {
+            .run = _bb_shutdown_deadline,
+            .cleanup = _bb_shutdown_timer_cleanup,
+            .userdata = s
+        });
+
+        if (s->timer)
+        {
+            s->refs++;
+            async_conn->shutdown = s;
+        }
+        else
+        {
+            free(s);
+            s = NULL;
+        }
+    }
+
+    if (!s)
+    {
+        /* No deadline, no wait: close with what the first step achieved. */
+        if (release)
+        {
+            bb_async_connection_destroy(async_conn);
+        }
+        else
+        {
+            bb_async_connection_close(async_conn);
+        }
+        return;
+    }
+
+    /* The owner's tasks are done; only the shutdown touches the socket now. */
+    _bb_async_connection_cancel_tasks(async_conn);
+
+    if (release)
+    {
+        async_conn->released = true;
+        async_conn->disconnect = NULL;
+        async_conn->disconnect_userdata = NULL;
+    }
+
+    /* Re-run the step through the common path, which arms the first wait. The
+     * step already ran once above; running it again is harmless (OpenSSL's
+     * SSL_shutdown is designed to be called repeatedly). */
+    _bb_async_shutdown_step(s);
+}
+
+void bb_async_connection_shutdown(bb_async_connection_t *async_conn, uint32_t timeout_ms)
+{
+    _bb_async_shutdown_begin(async_conn, timeout_ms, false);
+}
+
+void bb_async_connection_release(bb_async_connection_t *async_conn, uint32_t timeout_ms)
+{
+    _bb_async_shutdown_begin(async_conn, timeout_ms, true);
+}
+
 void bb_async_connection_close(bb_async_connection_t *async_conn)
 {
     if (!async_conn)
@@ -189,6 +473,9 @@ void bb_async_connection_close(bb_async_connection_t *async_conn)
     }
 
     _bb_async_guard_enter(async_conn);
+
+    /* An immediate close overrides a graceful one in progress. */
+    _bb_async_shutdown_cancel(async_conn);
 
     /* Order matters: deregister from the poller, then close the fd, and only
      * then tell the owner (whose callback may open sockets that reuse the fd). */
@@ -277,7 +564,7 @@ static void _bb_write_task_step(bb_task_t *task, bb_async_connection_t *async_co
         /* The disconnect callback may have destroyed the connection and the
          * owner behind write_userdata along with it; there is nobody left to
          * report the failure to. */
-        if (!async_conn->destroy_pending && async_conn->write_failure)
+        if (!async_conn->destroy_pending && !async_conn->released && async_conn->write_failure)
         {
             async_conn->write_failure(task, async_conn->write_userdata);
         }
@@ -415,7 +702,7 @@ static void _bb_read_task_step(bb_task_t *task, bb_async_connection_t *async_con
             default:
             {
                 bb_runtime_cancel_task(async_conn->runtime, task);
-                if (!async_conn->destroy_pending && async_conn->read_error)
+                if (!async_conn->destroy_pending && !async_conn->released && async_conn->read_error)
                 {
                     async_conn->read_error(err, async_conn->read_userdata);
                 }
@@ -445,7 +732,7 @@ static void _bb_read_task_step(bb_task_t *task, bb_async_connection_t *async_con
     bb_read_status_t status = async_conn->read_step(async_conn->read_userdata);
 
     /* read_step may have destroyed the connection (and its owner). */
-    if (status.result == BB_READ_ERROR && !async_conn->destroy_pending && async_conn->read_error)
+    if (status.result == BB_READ_ERROR && !async_conn->destroy_pending && !async_conn->released && async_conn->read_error)
     {
         async_conn->read_error(status.err, async_conn->read_userdata);
     }

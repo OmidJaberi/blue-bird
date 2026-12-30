@@ -186,6 +186,9 @@ static void _server_clear_disconnect_hook(bb_async_connection_t *async_conn)
     }
 }
 
+/* How long a released TLS connection may take to finish its shutdown. */
+#define BB_SERVER_TLS_SHUTDOWN_MS 1000u
+
 static void _server_task_data_cleanup(bb_server_task_data_t *data)
 {
     if (!data)
@@ -212,7 +215,10 @@ static void _server_task_data_cleanup(bb_server_task_data_t *data)
     }
     else if (data->async_conn)
     {
-        bb_async_connection_destroy(data->async_conn);
+        /* Plain TCP: same as destroy. TLS: finish the close_notify exchange in
+         * the background (bounded) instead of dropping the alert when the send
+         * buffer is full, e.g. right after a large response. */
+        bb_async_connection_release(data->async_conn, BB_SERVER_TLS_SHUTDOWN_MS);
     }
 
     free(data);

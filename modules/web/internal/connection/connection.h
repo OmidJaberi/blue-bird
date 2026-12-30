@@ -84,6 +84,14 @@ bb_connection_t *bb_connection_create(bb_socket_t client_fd);
 bb_connection_t *bb_connection_create_non_blocking(bb_socket_t fd);
 void bb_connection_destroy(bb_connection_t *connection);
 
+/*
+ * One non-blocking step of the transport-level shutdown (for TLS, the
+ * close_notify exchange); see bb_transport_ops_t::shutdown for the statuses.
+ * Plain TCP has nothing to exchange and always answers OK. Unsent data in the
+ * write buffer is not flushed by this: finish writing first.
+ */
+bb_transport_status_t bb_connection_shutdown_step(bb_connection_t *connection);
+
 int bb_connection_buffer_add(bb_connection_t *connection, char *buffer, size_t length);
 
 /*

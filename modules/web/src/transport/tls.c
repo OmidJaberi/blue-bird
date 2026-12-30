@@ -26,6 +26,15 @@ struct bb_tls_context {
 typedef struct {
     SSL *ssl;
     bool handshake_complete;
+
+    /* Our close_notify has been written in full; what is left of the shutdown
+     * is waiting for the peer's. */
+    bool close_notify_sent;
+
+    /* A fatal I/O or protocol error (or the peer vanishing) has been seen.
+     * OpenSSL forbids SSL_shutdown() after one, and there is nobody left to
+     * send a close_notify to anyway. */
+    bool fatal;
 } _bb_tls_transport_impl_t;
 
 /* --------------------------------------------------------------------- */
@@ -209,9 +218,9 @@ void bb_tls_context_destroy(bb_tls_context_t *ctx)
 /* Transport (per-connection SSL object)                                 */
 /* --------------------------------------------------------------------- */
 
-static bb_transport_status_t _bb_tls_map_ssl_error(SSL *ssl, int ret)
+static bb_transport_status_t _bb_tls_map_ssl_error(_bb_tls_transport_impl_t *impl, int ret)
 {
-    int err = SSL_get_error(ssl, ret);
+    int err = SSL_get_error(impl->ssl, ret);
 
     switch (err)
     {
@@ -222,12 +231,14 @@ static bb_transport_status_t _bb_tls_map_ssl_error(SSL *ssl, int ret)
             return BB_TRANSPORT_WANT_WRITE;
 
         case SSL_ERROR_ZERO_RETURN:
-            /* Peer sent close_notify: orderly TLS-level shutdown. */
+            /* Peer sent close_notify: orderly TLS-level shutdown. The session
+             * is still usable for our own close_notify in reply. */
             return BB_TRANSPORT_CLOSED;
 
         case SSL_ERROR_SYSCALL:
             /* ret == 0 with no queued OpenSSL error means the underlying
              * socket hit EOF/was reset before a close_notify arrived. */
+            impl->fatal = true;
             if (ERR_peek_error() == 0)
             {
                 BB_LOG_ERROR("TLS connection closed abruptly (no close_notify).\n");
@@ -237,10 +248,27 @@ static bb_transport_status_t _bb_tls_map_ssl_error(SSL *ssl, int ret)
             return BB_TRANSPORT_ERROR;
 
         case SSL_ERROR_SSL:
+            impl->fatal = true;
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+            /* OpenSSL 3 reports a peer that simply closed the TCP connection
+             * without a close_notify as a protocol error. That is the common
+             * way for clients to hang up, and it is the same condition the
+             * SYSCALL case above describes: a closed connection, not a fault. */
+            {
+                unsigned long last = ERR_peek_last_error();
+                if (ERR_GET_LIB(last) == ERR_LIB_SSL && ERR_GET_REASON(last) == SSL_R_UNEXPECTED_EOF_WHILE_READING)
+                {
+                    while (ERR_get_error() != 0) { }
+                    BB_LOG_ERROR("TLS connection closed abruptly (no close_notify).\n");
+                    return BB_TRANSPORT_CLOSED;
+                }
+            }
+#endif
             _bb_tls_error(BB_ERR_TLS_HANDSHAKE, "TLS protocol error");
             return BB_TRANSPORT_ERROR;
 
         default:
+            impl->fatal = true;
             BB_LOG_ERROR("Unhandled TLS error condition (%d).\n", err);
             return BB_TRANSPORT_ERROR;
     }
@@ -258,7 +286,7 @@ static bb_transport_status_t _bb_tls_handshake(bb_transport_t *transport)
         return BB_TRANSPORT_OK;
     }
 
-    return _bb_tls_map_ssl_error(impl->ssl, ret);
+    return _bb_tls_map_ssl_error(impl, ret);
 }
 
 static bb_transport_status_t _bb_tls_read(bb_transport_t *transport, void *buffer, size_t capacity, size_t *bytes_read)
@@ -277,7 +305,7 @@ static bb_transport_status_t _bb_tls_read(bb_transport_t *transport, void *buffe
         return BB_TRANSPORT_OK;
     }
 
-    return _bb_tls_map_ssl_error(impl->ssl, ret);
+    return _bb_tls_map_ssl_error(impl, ret);
 }
 
 static bb_transport_status_t _bb_tls_write(bb_transport_t *transport, const void *buffer, size_t length, size_t *bytes_written)
@@ -294,33 +322,109 @@ static bb_transport_status_t _bb_tls_write(bb_transport_t *transport, const void
         return BB_TRANSPORT_OK;
     }
 
-    return _bb_tls_map_ssl_error(impl->ssl, ret);
+    return _bb_tls_map_ssl_error(impl, ret);
 }
 
+/*
+ * Second phase: our close_notify is out, wait for the peer's. SSL_read() is the
+ * documented way to do this when the peer may still be sending application
+ * data: it consumes and discards it. (OpenSSL 3's SSL_shutdown() instead fails
+ * with a fatal "application data after close_notify" error.)
+ */
+static bb_transport_status_t _bb_tls_await_peer_close_notify(_bb_tls_transport_impl_t *impl)
+{
+    char scratch[1024];
+
+    for (;;)
+    {
+        ERR_clear_error();
+        int n = SSL_read(impl->ssl, scratch, (int)sizeof(scratch));
+
+        if (n > 0)
+            continue;   /* data sent before the peer noticed our close_notify */
+
+        switch (SSL_get_error(impl->ssl, n))
+        {
+            case SSL_ERROR_ZERO_RETURN:
+                return BB_TRANSPORT_OK;           /* the peer's close_notify */
+
+            case SSL_ERROR_WANT_READ:
+                return BB_TRANSPORT_WANT_READ;
+
+            case SSL_ERROR_WANT_WRITE:
+                return BB_TRANSPORT_WANT_WRITE;
+
+            default:
+                /* Reset, EOF without a close_notify, or a broken peer: it is not
+                 * going to answer, and our own alert has been delivered. */
+                impl->fatal = true;
+                ERR_clear_error();
+                return BB_TRANSPORT_CLOSED;
+        }
+    }
+}
+
+/*
+ * One step of the TLS shutdown (close_notify exchange). Safe to call again
+ * whenever the socket reports the readiness the previous call asked for:
+ *
+ *   OK          both close_notify alerts have been exchanged, or there was no
+ *               established session to close.
+ *   WANT_WRITE  our close_notify is only partly written (send buffer full):
+ *               call again when the socket is writable.
+ *   WANT_READ   our close_notify is out; the peer's has not arrived. Call
+ *               again when the socket is readable if you want to wait for it
+ *               (RFC 8446 6.1 lets the initiator close without waiting).
+ *   CLOSED      the peer is gone (reset/EOF); nothing more can be exchanged.
+ *   ERROR       fatal.
+ */
 static bb_transport_status_t _bb_tls_shutdown(bb_transport_t *transport)
 {
     _bb_tls_transport_impl_t *impl = transport->impl;
 
     /* A failed or not-yet-started handshake has no established TLS session
-     * to close. Calling SSL_shutdown() in that state produces a misleading
-     * OpenSSL "shutdown while in init" protocol error during cleanup. */
-    if (!impl->handshake_complete)
+     * to close, and OpenSSL forbids SSL_shutdown() after a fatal error. */
+    if (!impl->handshake_complete || impl->fatal)
         return BB_TRANSPORT_OK;
+
+    if (impl->close_notify_sent)
+        return _bb_tls_await_peer_close_notify(impl);
 
     ERR_clear_error();
     int ret = SSL_shutdown(impl->ssl);
+
     if (ret == 1)
-        return BB_TRANSPORT_OK;
+        return BB_TRANSPORT_OK;     /* the peer's close_notify had already arrived */
 
     if (ret == 0)
     {
-        /* Our close_notify was sent; the peer's hasn't arrived yet. This
-         * is a normal half of a bidirectional shutdown, not an error --
-         * the caller treats this as "best effort, don't loop on it". */
+        impl->close_notify_sent = true;
         return BB_TRANSPORT_WANT_READ;
     }
 
-    return _bb_tls_map_ssl_error(impl->ssl, ret);
+    switch (SSL_get_error(impl->ssl, ret))
+    {
+        case SSL_ERROR_WANT_WRITE:
+            return BB_TRANSPORT_WANT_WRITE;   /* our alert is only partly written */
+
+        case SSL_ERROR_WANT_READ:
+            impl->close_notify_sent = true;   /* alert out, waiting for the peer's */
+            return BB_TRANSPORT_WANT_READ;
+
+        case SSL_ERROR_ZERO_RETURN:
+            return BB_TRANSPORT_OK;
+
+        case SSL_ERROR_SYSCALL:
+            /* EPIPE/ECONNRESET/EOF: the peer hung up on us. */
+            impl->fatal = true;
+            ERR_clear_error();
+            return BB_TRANSPORT_CLOSED;
+
+        default:
+            impl->fatal = true;
+            ERR_clear_error();
+            return BB_TRANSPORT_ERROR;
+    }
 }
 
 static void _bb_tls_destroy(bb_transport_t *transport)

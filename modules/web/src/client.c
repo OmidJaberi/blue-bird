@@ -376,8 +376,11 @@ static bb_read_status_t _client_tls_handshake_step(void *userdata)
     {
         data->callback(data->client, err, data->userdata);
         bb_client_close(data->client);
-        free(data);
     }
+
+    /* The handshake read task is gone (paused or the client closed) and the
+     * request phase carries its own task data: this one is spent either way. */
+    free(data);
     return (bb_read_status_t){ BB_READ_DONE, BB_SUCCESS() };
 }
 
