@@ -463,7 +463,8 @@ int64_t bb_migrate_next_version(const bb_migration_set_t *set)
     if (!set || set->count == 0)
         return 1;
 
-    return set->items[set->count - 1].version + 1; /* set is sorted ascending */
+    int64_t highest = set->items[set->count - 1].version;
+    return highest == INT64_MAX ? -1 : highest + 1;
 }
 
 static int digit_count(int64_t v)

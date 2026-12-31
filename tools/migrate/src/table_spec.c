@@ -7,7 +7,7 @@
 
 /* Keep in step with field_type_to_sql() in Persist's model_sqlite.c and
  * model_postgres.c. */
-static const char *sql_type_for(bb_migrate_dialect_t dialect, const char *manifest_type)
+const char *bb_migrate_sql_type_for(bb_migrate_dialect_t dialect, const char *manifest_type)
 {
     int postgres = dialect == BB_MIGRATE_DIALECT_POSTGRES;
 
@@ -116,7 +116,7 @@ int bb_migrate_spec_from_manifest_for(bb_migrate_dialect_t dialect, const char *
         bb_json_t *f = bb_json_array_get_index(fields, (unsigned int)i);
         const char *name = f && bb_json_get_type(f) == BB_JSON_OBJECT ? text_of(f, "name") : NULL;
         const char *type = name ? text_of(f, "type") : NULL;
-        const char *sql_type = type ? sql_type_for(dialect, type) : NULL;
+        const char *sql_type = type ? bb_migrate_sql_type_for(dialect, type) : NULL;
         bb_migrate_column_t *c = &out->columns[i];
 
         if (!name || copy_checked(c->name, sizeof c->name, name) != 0)

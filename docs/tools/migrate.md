@@ -396,3 +396,13 @@ Left out on purpose so step 1 stays small. The seams for each already exist:
   template for type changes. Until then they are refused and written by hand.
 - **Library API / run on app startup.** The core is already a library
   (`bb_migrate_core`); it just isn't a public module yet.
+
+## Schema-driven generated history
+
+For manifest-to-manifest migrations, including SQLite rebuilds, constraints,
+indexes, and generated rollback scripts, use
+[bb-codegen --migrations](codegen.md#stage-6-database-migrations-sqlite).
+Its up files use this tool's existing version, checksum, and ledger
+conventions. `bb-migrate up` remains the only automatic application step;
+the generator never connects to an application database. The older
+`bb-migrate generate/verify` workflow for hand-written history is unchanged.

@@ -20,3 +20,13 @@ bb_add_module_tests(
     bb_migrate_core
     ${BB_MIGRATE_TEST_LIBS}
 )
+
+# Each test owns its SQL/database fixtures. Several integration tests use
+# the same 0001_create_tasks.sql filename, so sharing a working directory
+# races when CTest runs them in parallel.
+get_property(migrate_tests DIRECTORY PROPERTY TESTS)
+foreach(test_name IN LISTS migrate_tests)
+    set(test_work "${CMAKE_CURRENT_BINARY_DIR}/work/${test_name}")
+    file(MAKE_DIRECTORY "${test_work}")
+    set_tests_properties("${test_name}" PROPERTIES WORKING_DIRECTORY "${test_work}")
+endforeach()

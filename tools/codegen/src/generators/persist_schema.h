@@ -9,4 +9,7 @@
  * hand-written offsetof() boilerplate this used to require. */
 extern const bb_codegen_generator_t bb_codegen_persist_schema_generator;
 
+/* Reuses the generator's field and schema validation without writing files. */
+int bb_codegen_persist_schema_validate(bb_json_t *manifest, const char *path);
+
 #endif //BB_CODEGEN_PERSIST_SCHEMA_H

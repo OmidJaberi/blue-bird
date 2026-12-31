@@ -3,6 +3,12 @@ bb_add_module_tests(
     bb_codegen_core
 )
 
+add_test(NAME codegen.test_migration_cli
+    COMMAND ${CMAKE_COMMAND}
+        -DCODEGEN=$<TARGET_FILE:bb-codegen>
+        -DWORK=${CMAKE_CURRENT_BINARY_DIR}/migration_cli
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/e2e/test_migration_cli.cmake)
+
 # The end-to-end proof below links the real SQLite backend, so it is only
 # built with SQLite (-DBB_WITH_SQLITE=OFF skips it).
 if(NOT BB_WITH_SQLITE)

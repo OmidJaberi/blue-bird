@@ -9,6 +9,9 @@ configure_file(
 add_library(bb_codegen_core
     src/manifest.c
     src/ir.c
+    src/schema_migration.c
+    src/schema_diff.c
+    src/schema_sql.c
     src/generators/persist_schema.c
     src/generators/web_resource.c
 )
@@ -24,6 +27,7 @@ target_link_libraries(bb_codegen_core
         bluebird_error
         bluebird_utils
         bluebird_template
+        bb_migrate_core
 )
 
 add_executable(bb-codegen

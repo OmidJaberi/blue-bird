@@ -238,3 +238,180 @@ are optional. Item operations use the primary-key field type for their `id`
 path parameter. The generated OpenAPI is a contract description only: handlers
 remain responsible for enforcing authorization and validating/serializing
 incoming HTTP payloads.
+
+---
+
+# Database Migrations (SQLite)
+
+Use the existing `generate` and `check` commands with `--migrations` to
+generate versioned SQL changes from the **complete set** of version 1
+`persist.schema` manifests. This mode consumes the project IR and the same
+schema validator as C generation; it does not generate C files. Run ordinary
+codegen separately when updating model code.
+
+```bash
+bb-codegen generate --out migrations --migrations schemas/*.schema.json
+bb-codegen check    --out migrations --migrations schemas/*.schema.json
+```
+
+Use a dedicated, initially empty migration directory for this mode. The last
+generated migration contains the previous schema definition; no second set of
+manifests or production database is needed. Always include every managed table,
+even those that did not change. An omitted table is a proposed removal, not
+an instruction to skip it. For an intentionally empty complete project, use
+`--migrations --empty` instead of manifest paths.
+
+## Migration schema requirements
+
+The same field types and validation rules as the C generator apply,
+including exactly one primary key per schema. SQL names must be plain ASCII
+identifiers, unique case-insensitively within their namespace. SQLite reserves
+`sqlite_*`, and this mode reserves `bb_schema_migrations` and
+`__bb_codegen_*`. Up to 64 fields per table are supported (the existing
+migration table-spec limit). SQL identifiers are quoted by the migration
+generator, but avoid SQL keywords for use with Persist's current unquoted
+SQLite runtime queries. Unknown options are rejected rather than
+interpreted as SQL. There is no nullable storage type or rename metadata.
+
+An optional `indexes` property is now accepted on `persist.schema`:
+
+```json
+"indexes": [
+    { "name": "tasks_status_idx", "fields": ["status"] },
+    { "name": "tasks_name_status_idx", "fields": ["name", "status"], "unique": true }
+]
+```
+
+Index names must be unique across all tables and indexes in the project.
+Each index has one or more distinct existing field names in key order.
+`unique` is optional, false by default. These are ordinary column indexes,
+not expression, partial, or descending indexes. They do not change generated
+C layouts.
+
+Stage 6 applies the following **SQL migration semantics**; ordinary Persist
+table creation and the generic C API remain unchanged:
+
+| Manifest | SQLite migration |
+|---|---|
+| `int`, `string`, `uuid`, `blob` | `INTEGER`, `TEXT`, `TEXT`, `BLOB` (shared bb-migrate type mapping) |
+| `primary_key` | `PRIMARY KEY NOT NULL` (one field) |
+| `required` | `NOT NULL`; required strings also reject empty values |
+| `unique` | `UNIQUE` (redundant for the primary key) |
+| `default` | Literal integer/string SQL default, in addition to the existing C initializer |
+| `min`, `max`, `min_length`, `max_length` | SQL `CHECK` constraints; string lengths count bytes, like C |
+| `size`, `auto_generate` | C metadata only; changes are tracked but do not change SQL storage |
+| `references` | Existing project metadata, not a SQL foreign key; automatic migrations containing it are refused |
+
+An absent `required` permits SQL NULL, but the C storage layer still has
+no independent nullable representation. SQL defaults apply only when a
+column is omitted by SQL; Persist usually inserts all fields, so keep using
+generated C initialization/validation. String capacities and application
+semantics are not automatically enforced by SQLite. Shrinking a C buffer
+requires explicit destructive-change approval and application-level data
+review. For FK enforcement and unsupported custom SQL operations, maintain
+hand-written migrations using [bb-migrate](migrate.md).
+
+## Versioning, history, and checking
+
+The migration directory contains contiguous `0001_schema.sql`,
+`0002_schema.sql`, etc., all loadable by the existing migration tool.
+Versions use the existing numeric next-version/filename helpers, not
+timestamps or manifest format versions. The up file contains a canonical
+project schema snapshot and the previous file's SHA-256 checksum as SQL
+comments. Tables, fields, and indexes are ordered by name; index column order
+is significant. C-only/reordering changes that do not affect the normalized
+schema need no migration; other metadata changes can produce comment-only
+migrations.
+
+Every invocation verifies the whole chain, including regenerated SQL and
+any matching rollback scripts, with the existing CRLF-normalized checksum
+function. A missing intermediate version, edited SQL, missing/edited down
+script, or an unmanaged migration is an error. Commit generated migrations
+with the manifests and do not hand-edit historical files. Re-running
+`generate` without changes writes nothing; `check` writes nothing even when
+the directory does not exist. A nonzero check means drift or invalid history/
+schema; it prints the structured differences and unsupported changes.
+
+The generated SQL is replayed in an **in-memory SQLite database only** when
+the tool is built with `BB_WITH_SQLITE=ON`. Generation never opens an
+application database. Use the existing tool separately on a reviewed database:
+
+```bash
+bb-migrate status --db app.db --dir migrations
+bb-migrate up     --db app.db --dir migrations
+```
+
+Existing hand-written migration histories continue to use `bb-migrate
+generate/verify/up`. Stage 6 does not automatically adopt unmanaged histories
+or existing tables: the first migration uses strict `CREATE TABLE`, not
+`IF NOT EXISTS`, to avoid silently accepting a different table shape.
+Do not mix generated and hand-written up histories in one managed directory.
+For a custom transition, switch that directory to manual management rather
+than changing the generated history. Generate from one working copy at a time;
+new files use exclusive creation and are never overwritten.
+
+## Destructive changes and rollback
+
+Ordinary additions use `ALTER TABLE ... ADD COLUMN` when possible. Removing
+fields, changing types, primary keys, unique/default/required/check constraints,
+and adding unique fields may require a transactional table rebuild. Existing
+columns are copied explicitly by name; new columns receive their defaults.
+The SQL never guesses renames or silently invents data backfills.
+
+Drops, type conversions and buffer shrinkage require
+`--allow-destructive` on `generate`. A rename appears as a remove and add;
+approve only deliberate drop/add changes. Case-only table/field renames,
+adding a primary key column to an existing table, adding a required column
+without a default, and unsupported type conversions require a manual
+migration. Automatic conversions are limited to int/string, guarded for
+canonical, in-range values and destination capacity. Other conversions
+(even string/UUID, which share SQLite TEXT affinity) are refused.
+
+Rebuild and drop SQL guards check for unexpected column names/types/key/null
+flags, external indexes, triggers, views, and foreign keys. A failed guard,
+constraint, conversion or index creation aborts the transaction under
+`bb-migrate`; no partial replacement or ledger row is committed. For
+conservatism, any view in the database blocks a rebuild/drop. The guards do
+not identify every possible out-of-band constraint, custom table option or
+index modification. Use only with exclusively managed tables and review/
+back up the database before applying migrations. Data-dependent checks may
+fail even though the empty scratch replay succeeded.
+
+A down file is created under `migrations/down/` using the same version
+and filename only for changes with a data-preserving inverse (e.g. index
+changes or reversible constraint changes). A down migration can still fail
+if newer rows violate previous constraints. Add/drop tables, add/drop columns,
+type conversions and C buffer shrinkage are explicitly marked
+`IRREVERSIBLE` in the up file; no pretend rollback is generated.
+`bb-migrate` remains forward-only and does not scan `down/` recursively.
+Down files are for reviewed, transactional manual recovery; do not feed
+them into `bb-migrate up` or manually execute them on a ledger-tracked
+database without a coordinated ledger/version recovery plan.
+
+Only SQLite (3.37 or later, for table introspection and ADD COLUMN constraint
+checking) is supported by this mode; `--dialect sqlite` is the default.
+PostgreSQL is deliberately refused by codegen, although the existing
+`bb-migrate` PostgreSQL functionality remains available. With SQLite
+disabled, SQL is still generated/checked offline but no scratch execution
+is performed.
+
+## Practical example
+
+See [the Todo migration tutorial](../../examples/todo/migration_codegen/README.md).
+Starting with the existing task schema, add a field:
+
+```json
+{ "name": "priority", "type": "int", "default": 0 }
+```
+
+Regenerate to produce the next version, containing:
+
+```sql
+ALTER TABLE "tasks" ADD COLUMN "priority" INTEGER DEFAULT 0;
+```
+
+Then add an index on `status`; the following version contains
+`CREATE INDEX "tasks_status_idx" ON "tasks" ("status");` and its
+separate down file contains `DROP INDEX "tasks_status_idx";`.
+The column addition is irreversible by policy because dropping it later
+could discard new priority values.

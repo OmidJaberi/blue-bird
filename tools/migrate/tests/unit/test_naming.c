@@ -114,6 +114,11 @@ int main(void)
     test_wide_versions_keep_their_width();
     test_bad_names_rejected();
 
+    bb_migration_t exhausted = {0};
+    exhausted.version = INT64_MAX;
+    bb_migration_set_t set = { &exhausted, 1 };
+    BB_ASSERT(bb_migrate_next_version(&set) == -1);
+
     printf("All migration naming tests passed!\n");
     return 0;
 }

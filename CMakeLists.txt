@@ -262,8 +262,8 @@ endif() # BLUEBIRD_INSTALL
 
 # Developer tools (bb-codegen, bb-migrate, etc.)
 if(BUILD_TOOLS)
-    add_subdirectory(tools/codegen)
     add_subdirectory(tools/migrate)
+    add_subdirectory(tools/codegen)
 endif()
 
 # Examples

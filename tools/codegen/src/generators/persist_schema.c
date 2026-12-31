@@ -102,6 +102,7 @@ static char *bb_codegen_to_upper_copy(const char *s)
 {
     size_t len = strlen(s);
     char *out = malloc(len + 1);
+    if (!out) return NULL;
     for (size_t i = 0; i < len; i++)
         out[i] = (char)toupper((unsigned char)s[i]);
     out[len] = '\0';
@@ -215,6 +216,10 @@ static int bb_codegen_build_field_view(bb_json_t *field_json,
                                        int *is_primary_key_out,
                                        int *is_uuid_out)
 {
+    if (!field_json || bb_json_get_type(field_json) != BB_JSON_OBJECT) {
+        fprintf(stderr, "bb-codegen: %s: fields[%zu] must be an object\n", manifest_path, index);
+        return -1;
+    }
     bb_json_t *name_j = bb_json_object_get_value(field_json, "name");
 
     if (!name_j || bb_json_get_type(name_j) != BB_JSON_TEXT)
@@ -311,6 +316,11 @@ static int bb_codegen_build_field_view(bb_json_t *field_json,
         return -1;
     }
 
+    if (auto_generate && !is_uuid) {
+        fprintf(stderr, "bb-codegen: %s: field \"%s\" auto_generate requires uuid\n", manifest_path, name);
+        return -1;
+    }
+
     char flags_expr[160] = "";
     int have_flag = 0;
 
@@ -370,7 +380,7 @@ static int bb_codegen_build_field_view(bb_json_t *field_json,
             free(name_literal); return -1;
         }
     }
-    if (strcmp(type, "int") != 0 && strcmp(type, "string") != 0 &&
+    if (strcmp(type, "string") != 0 &&
         (bb_json_object_get_value(field_json, "min_length") || bb_json_object_get_value(field_json, "max_length"))) {
         fprintf(stderr, "bb-codegen: %s: field \"%s\" string length constraints require type string\n", manifest_path, name);
         free(name_literal); return -1;
@@ -413,7 +423,11 @@ query_ready:
     char references_field_expr[128] = "NULL";
 
     bb_json_t *references = bb_json_object_get_value(field_json, "references");
-    if (references && bb_json_get_type(references) == BB_JSON_OBJECT)
+    if (references && bb_json_get_type(references) != BB_JSON_OBJECT) {
+        fprintf(stderr, "bb-codegen: %s: field \"%s\" references must be an object\n", manifest_path, name);
+        free(name_literal); return -1;
+    }
+    if (references)
     {
         bb_json_t *ref_schema = bb_json_object_get_value(references, "schema");
         bb_json_t *ref_field = bb_json_object_get_value(references, "field");
@@ -425,7 +439,7 @@ query_ready:
                     "bb-codegen: %s: field \"%s\" has a \"references\" object but is missing "
                     "string \"schema\"/\"field\" in it\n",
                     manifest_path, name);
-            return -1;
+            free(name_literal); return -1;
         }
 
         char *schema_literal = bb_codegen_c_string_literal(bb_json_get_value_text(ref_schema));
@@ -459,6 +473,46 @@ query_ready:
     return 0;
 }
 
+/* Indexes are optional migration metadata; the C layout is unchanged. */
+static int validate_indexes(bb_json_t *manifest, bb_json_t *fields, const char *path)
+{
+    bb_json_t *indexes = bb_json_object_get_value(manifest, "indexes");
+    if (!indexes) return 0;
+    if (bb_json_get_type(indexes) != BB_JSON_ARRAY) goto bad;
+    for (size_t i = 0; i < bb_json_get_size(indexes); ++i) {
+        bb_json_t *idx = bb_json_array_get_index(indexes, (unsigned)i);
+        if (bb_json_get_type(idx) != BB_JSON_OBJECT) goto bad;
+        bb_json_t *name = bb_json_object_get_value(idx, "name");
+        bb_json_t *cols = bb_json_object_get_value(idx, "fields");
+        if (!name || bb_json_get_type(name) != BB_JSON_TEXT ||
+            !bb_codegen_is_valid_identifier(bb_json_get_value_text(name)) ||
+            !cols || bb_json_get_type(cols) != BB_JSON_ARRAY || !bb_json_get_size(cols) ||
+            !bb_codegen_optional_bool_is_valid(idx, "unique")) goto bad;
+        for (size_t j = 0; j < i; ++j) {
+            bb_json_t *prev = bb_json_array_get_index(indexes, (unsigned)j);
+            if (strcmp(bb_json_get_value_text(name), bb_json_get_value_text(
+                    bb_json_object_get_value(prev, "name"))) == 0) goto bad;
+        }
+        for (size_t j = 0; j < bb_json_get_size(cols); ++j) {
+            bb_json_t *col = bb_json_array_get_index(cols, (unsigned)j);
+            int found = 0;
+            if (bb_json_get_type(col) != BB_JSON_TEXT) goto bad;
+            for (size_t k = 0; k < bb_json_get_size(fields); ++k) {
+                bb_json_t *f = bb_json_array_get_index(fields, (unsigned)k);
+                if (strcmp(bb_json_get_value_text(col), bb_json_get_value_text(
+                        bb_json_object_get_value(f, "name"))) == 0) found = 1;
+            }
+            if (!found) goto bad;
+            for (size_t k = 0; k < j; ++k)
+                if (bb_json_equal(col, bb_json_array_get_index(cols, (unsigned)k))) goto bad;
+        }
+    }
+    return 0;
+bad:
+    fprintf(stderr, "bb-codegen: %s: indexes require unique identifier names, non-empty distinct field names from the schema, and optional boolean unique\n", path);
+    return -1;
+}
+
 static int bb_codegen_build_view_model(bb_json_t *manifest, const char *manifest_path, bb_json_t **out_model)
 {
     const char *struct_name = bb_json_get_value_text(bb_json_object_get_value(manifest, "name"));
@@ -471,6 +525,10 @@ static int bb_codegen_build_view_model(bb_json_t *manifest, const char *manifest
     }
 
     bb_json_t *table_j = bb_json_object_get_value(manifest, "table");
+    if (table_j && (bb_json_get_type(table_j) != BB_JSON_TEXT || !*bb_json_get_value_text(table_j))) {
+        fprintf(stderr, "bb-codegen: %s: table must be a non-empty string\n", manifest_path);
+        return -1;
+    }
     const char *table_name = (table_j && bb_json_get_type(table_j) == BB_JSON_TEXT)
                                   ? bb_json_get_value_text(table_j)
                                   : struct_name;
@@ -566,7 +624,13 @@ static int bb_codegen_build_view_model(bb_json_t *manifest, const char *manifest
         }
     }
 
+    if (validate_indexes(manifest, fields_j, manifest_path) != 0) {
+        bb_json_destroy(fields_view);
+        return -1;
+    }
+
     char *header_guard_upper = bb_codegen_to_upper_copy(struct_name);
+    if (!header_guard_upper) { bb_json_destroy(fields_view); return -1; }
     char header_guard[192];
     snprintf(header_guard, sizeof(header_guard), "BB_GENERATED_%s_SCHEMA_H", header_guard_upper);
     free(header_guard_upper);
@@ -601,6 +665,14 @@ static int bb_codegen_build_view_model(bb_json_t *manifest, const char *manifest
 /* ---------------------------
  * Rendering
  * --------------------------- */
+
+int bb_codegen_persist_schema_validate(bb_json_t *manifest, const char *path)
+{
+    bb_json_t *model = NULL;
+    int rc = bb_codegen_build_view_model(manifest, path, &model);
+    if (model) bb_json_destroy(model);
+    return rc;
+}
 
 static int bb_codegen_render_template(const char *template_filename, bb_json_t *view_model, char **out)
 {

@@ -44,6 +44,9 @@ typedef enum {
     BB_MIGRATE_DIALECT_POSTGRES
 } bb_migrate_dialect_t;
 
+/* Shared mapping for manifest generators. NULL for unsupported types. */
+const char *bb_migrate_sql_type_for(bb_migrate_dialect_t dialect, const char *manifest_type);
+
 typedef struct {
     char name[BB_MIGRATE_NAME_MAX];
     char type[BB_MIGRATE_TYPE_MAX]; /* upper-case SQL type, e.g. "TEXT" */

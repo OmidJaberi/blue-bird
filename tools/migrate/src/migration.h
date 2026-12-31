@@ -80,7 +80,7 @@ int bb_migrate_load_files(const char *const *paths, size_t count,
 void bb_migration_set_free(bb_migration_set_t *set);
 
 /* The version a newly generated migration should get: one more than the
- * highest in `set` (1 for an empty set). Counter-style numbering. */
+ * highest in `set` (1 for an empty set). Counter-style numbering. Returns -1 if exhausted. */
 int64_t bb_migrate_next_version(const bb_migration_set_t *set);
 
 /* Writes "<version>_<name>.sql" with the version zero-padded to at least 4
