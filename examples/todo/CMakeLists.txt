@@ -74,3 +74,20 @@ if(BUILD_TOOLS)
         endif()
     endif()
 endif()
+if(BUILD_TOOLS AND BUILD_TESTS)
+    set(BB_TODO_CODEGEN_MIGRATIONS ${CMAKE_CURRENT_SOURCE_DIR}/migration_codegen)
+    add_test(
+        NAME "examples.todo_codegen_migrations_check"
+        COMMAND $<TARGET_FILE:bb-codegen> check
+            --out ${BB_TODO_CODEGEN_MIGRATIONS}/migrations --migrations
+            ${BB_TODO_CODEGEN_MIGRATIONS}/indexed/task.schema.json
+    )
+    if(BB_WITH_SQLITE)
+        add_test(
+            NAME "examples.todo_codegen_migrations_verify"
+            COMMAND $<TARGET_FILE:bb-migrate> verify
+                --schema ${BB_TODO_CODEGEN_MIGRATIONS}/indexed/task.schema.json
+                --dir ${BB_TODO_CODEGEN_MIGRATIONS}/migrations
+        )
+    endif()
+endif()

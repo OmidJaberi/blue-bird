@@ -196,3 +196,10 @@ into just `New task text`. It's left this way deliberately to keep the
 example minimal — if you need real form handling, parse
 `bb_message_get_body(msg)` yourself (or switch to JSON bodies, as the
 `chat` example does).
+
+## Schema-driven migration generation
+
+The isolated [migration codegen tutorial](migration_codegen/README.md) shows
+how to generate and check a versioned SQLite history from successive Task
+manifests, including a new column and a reversible index. It does not change
+the Todo application's existing hand-written migration history.
