@@ -2,11 +2,12 @@
 
 `bb-codegen` turns small JSON manifests into generated C code. It generates
 Persist schemas (a struct + `bb_field_t[]` + `bb_schema_t`) and web resource
-scaffolding (HTTP route registration, handler hooks, and schema-aware OpenAPI output).
+scaffolding (HTTP route registration, handler hooks, and schema-aware OpenAPI output),
+plus declarative security policies integrated with generated resource guards.
 
 It's built to be a **universal manifest tool**, not a persist-only script:
 every manifest carries a `"kind"` field, and each kind is handled by an
-independent generator registered with the tool's core. `persist.schema` and `web.resource` are currently supported; the
+independent generator registered with the tool's core. `persist.schema`, `web.resource`, and `security.policy` are currently supported; the
 loader/dispatcher remains kind-agnostic, and new manifest kinds plug in through
 the generator registry.
 
@@ -117,6 +118,9 @@ The project preflight currently checks:
 - Every `persist.schema` field reference names a schema in the input set.
 - Every `web.resource.schema` reference names a `persist.schema` in the input set.
 - The referenced schema contains the requested field.
+- Security policies, role/permission assignments, resource bindings, and operation
+  access are validated and resolved once in the IR. Duplicate JSON object keys
+  and unknown resource/policy properties are rejected.
 
 Preflight happens before generation/check dispatch, avoiding partially updated
 output when a cross-manifest reference is unresolved. Dependency edges are
@@ -214,9 +218,10 @@ includes the referenced schema header and supplies typed repository adapters
 for the selected CRUD operations. The adapters accept an explicit
 `<Schema>_repo_t *`, delegate to the schema's validated repository wrappers,
 and avoid hidden global state. The list adapter returns a backend-allocated
-contiguous array that the caller must free. HTTP request parsing, authorization,
-serialization, pagination, and response policy remain application-owned; this
-keeps route wiring aligned with the current `bb_http_handler_cb` API.
+contiguous array that the caller must free. HTTP request parsing, serialization, pagination, and business logic remain
+application-owned. Authorization is application-owned for legacy resources;
+resources with `security_policy` receive generated, fail-closed route guards
+using the current `bb_http_handler_cb` and session APIs.
 
 Generate/check the resource and its model together:
 
@@ -236,8 +241,10 @@ defaults as required. Non-generated primary keys remain part of the create
 request model. Update request properties
 are optional. Item operations use the primary-key field type for their `id`
 path parameter. The generated OpenAPI is a contract description only: handlers
-remain responsible for enforcing authorization and validating/serializing
-incoming HTTP payloads.
+remain responsible for validating/serializing incoming HTTP payloads and
+object-specific access checks. Item registrations use the router's `/:id`
+syntax; OpenAPI uses `/{id}`. See [security policy codegen](security-policy-codegen.md)
+for generated access control and application-owned identity integration.
 
 ---
 
@@ -288,7 +295,7 @@ Each index has one or more distinct existing field names in key order.
 not expression, partial, or descending indexes. They do not change generated
 C layouts.
 
-Stage 6 applies the following **SQL migration semantics**; ordinary Persist
+The following **SQL migration semantics** are applied; ordinary Persist
 table creation and the generic C API remain unchanged:
 
 | Manifest | SQLite migration |
@@ -342,7 +349,7 @@ bb-migrate up     --db app.db --dir migrations
 ```
 
 Existing hand-written migration histories continue to use `bb-migrate
-generate/verify/up`. Stage 6 does not automatically adopt unmanaged histories
+generate/verify/up`. Code-Gen does not automatically adopt unmanaged histories
 or existing tables: the first migration uses strict `CREATE TABLE`, not
 `IF NOT EXISTS`, to avoid silently accepting a different table shape.
 Do not mix generated and hand-written up histories in one managed directory.

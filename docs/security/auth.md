@@ -85,14 +85,18 @@ After logout, the session is no longer valid.
 
 # Future Evolution
 
+[security policy codegen](../tools/security-policy-codegen.md) generates
+role/permission evaluation and guarded resource routes using the existing
+session API and application-owned role membership. It does not add a role
+store or a new authentication mechanism.
+
 Potential future additions include:
 
 - authentication middleware
 - JWT authentication
 - OAuth integrations
 - OpenID Connect
-- permissions
-- role systems
+- runtime permission and role storage APIs
 - multi-factor authentication
 
 These features are expected to build on the existing authentication abstractions.

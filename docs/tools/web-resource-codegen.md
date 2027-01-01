@@ -37,7 +37,9 @@ The generated header also includes the referenced `<Schema>_schema.generated.h` 
 
 These adapters keep persistence operations reusable without coupling HTTP handlers to a global repository or hidden application state. Pass the repository explicitly from your application-owned handler context. The `list` adapter returns a backend-allocated contiguous array of schema structs through `void **items`; the caller owns that allocation and must release it with `free()`.
 
-The generated registration function still only binds HTTP methods and paths. It does not implement request parsing, serialization, authorization, pagination, or status-code policy. Those remain application responsibilities.
+For a legacy resource without `security_policy`, registration binds the application handlers directly. With a `security_policy` reference, it instead binds generated guarded handlers that authorize the operation before invoking the application handler. Policy-managed operations without a resolved allow rule deny access. See [security policy codegen](security-policy-codegen.md) for the binding, rule syntax, and required application hooks. Request parsing, serialization, pagination, business rules, and object-level authorization remain application responsibilities.
+
+The runtime router uses `/:id` for item operations; the generated OpenAPI document uses `/{id}`. Rebuild generated resource registrations from their manifests to obtain the corrected runtime syntax.
 
 ## Generate and check
 

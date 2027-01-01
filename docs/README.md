@@ -84,6 +84,8 @@ Blue-Bird is a modular backend and web framework written in C, focused on:
 # Developer Tools
 
 - [bb-codegen](tools/codegen.md)
+- [Web resource codegen](tools/web-resource-codegen.md)
+- [Security policy codegen](tools/security-policy-codegen.md)
 - [bb-migrate](tools/migrate.md)
 
 ---
