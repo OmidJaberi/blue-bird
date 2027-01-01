@@ -1,15 +1,16 @@
 #include "generators/web_resource.h"
+#include "ir.h"
 #include <blue-bird/utils/platform.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define BB_WEB_OP_LIST   1u
-#define BB_WEB_OP_CREATE 2u
-#define BB_WEB_OP_GET    4u
-#define BB_WEB_OP_UPDATE 8u
-#define BB_WEB_OP_DELETE 16u
+#define BB_WEB_OP_LIST   (1u << BB_WEB_LIST)
+#define BB_WEB_OP_CREATE (1u << BB_WEB_CREATE)
+#define BB_WEB_OP_GET    (1u << BB_WEB_GET)
+#define BB_WEB_OP_UPDATE (1u << BB_WEB_UPDATE)
+#define BB_WEB_OP_DELETE (1u << BB_WEB_DELETE)
 
 typedef struct { char *data; size_t len, cap; } text_buf_t;
 static int append(text_buf_t *b, const char *s)
@@ -59,20 +60,6 @@ static int text_equal(const char *a,const char *b)
         ++a; ++b;
     }
     return *a=='\0' && *b=='\0';
-}
-static unsigned int operations(bb_json_t *m, int *valid)
-{
-    bb_json_t *a=bb_json_object_get_value(m,"operations");
-    unsigned int mask=0; *valid=1;
-    if(!a) return BB_WEB_OP_LIST|BB_WEB_OP_CREATE|BB_WEB_OP_GET|BB_WEB_OP_UPDATE|BB_WEB_OP_DELETE;
-    if(bb_json_get_type(a)!=BB_JSON_ARRAY || bb_json_get_size(a)==0){*valid=0;return 0;}
-    for(size_t i=0;i<bb_json_get_size(a);++i){bb_json_t *v=bb_json_array_get_index(a,(unsigned int)i);
-        if(!v || bb_json_get_type(v)!=BB_JSON_TEXT){*valid=0;return 0;} const char *s=bb_json_get_value_text(v); unsigned int bit=0;
-        if(!strcmp(s,"list"))bit=BB_WEB_OP_LIST; else if(!strcmp(s,"create"))bit=BB_WEB_OP_CREATE;
-        else if(!strcmp(s,"get"))bit=BB_WEB_OP_GET; else if(!strcmp(s,"update"))bit=BB_WEB_OP_UPDATE;
-        else if(!strcmp(s,"delete"))bit=BB_WEB_OP_DELETE; else {*valid=0;return 0;}
-        if(mask&bit){*valid=0;return 0;} mask|=bit;
-    } return mask;
 }
 static int append_json_string(text_buf_t *b, const char *s)
 {
@@ -202,16 +189,48 @@ static int append_id_parameter(text_buf_t *o, bb_json_t *schema)
     return append(o, "}}]");
 }
 
+static const char *access_name(bb_codegen_access_mode_t mode)
+{
+    switch (mode) {
+        case BB_ACCESS_PUBLIC: return "public";
+        case BB_ACCESS_AUTHENTICATED: return "authenticated";
+        case BB_ACCESS_PERMISSION: return "permission";
+        case BB_ACCESS_ROLE: return "role";
+        case BB_ACCESS_DENY: return "deny";
+        default: return NULL;
+    }
+}
+
+static int append_access_description(text_buf_t *o, const bb_codegen_ir_manifest_t *entry, int operation)
+{
+    if (!entry || !entry->resource_policy) return 0;
+    const bb_codegen_ir_policy_t *p = entry->resource_policy;
+    const bb_codegen_access_t *a = &entry->access[operation];
+    const char *mode = access_name(a->mode);
+    if (!mode || append(o, ", \"x-blue-bird-access\": {\"policy\": ") ||
+        append_json_string(o, p->name) || append(o, ", \"access\": ") ||
+        append_json_string(o, mode)) return -1;
+    if (a->mode == BB_ACCESS_PERMISSION &&
+        (append(o, ", \"permission\": ") || append_json_string(o, p->permissions[a->target]))) return -1;
+    if (a->mode == BB_ACCESS_ROLE &&
+        (append(o, ", \"role\": ") || append_json_string(o, p->roles[a->target].name))) return -1;
+    if (append(o, "}")) return -1;
+    /* No authentication transport is implied. Public really is explicit
+     * OpenAPI public; protected operations use the vendor extension. */
+    if (a->mode == BB_ACCESS_PUBLIC && append(o, ", \"security\": []")) return -1;
+    return 0;
+}
+
 static int append_operation(text_buf_t *o, const char *name, const char *operation,
                             const char *method, bb_json_t *schema,
                             int request_body, int response_array, int response_object,
-                            int has_id_parameter)
+                            int has_id_parameter, const bb_codegen_ir_manifest_t *entry, int op)
 {
     const char *schema_name = bb_json_get_value_text(bb_json_object_get_value(schema, "name"));
     char line[512];
     if (!schema_name) return -1;
     snprintf(line, sizeof(line), "\n      \"%s\": {\"operationId\": \"%s_%s\"", method, name, operation);
-    if (append(o, line)) return -1;
+    if (append(o, line) || append_access_description(o, entry, op)) return -1;
     if (has_id_parameter && append_id_parameter(o, schema)) return -1;
     if (request_body) {
         const char *suffix = strcmp(operation, "create") == 0 ? "Create" : "Update";
@@ -219,7 +238,10 @@ static int append_operation(text_buf_t *o, const char *name, const char *operati
         if (append(o, ", \"requestBody\": {\"required\": true, \"content\": {\"application/json\": {\"schema\": {\"$ref\": ") || append_json_string(o, ref) || append(o, "}}}}")) return -1;
     }
     if (append(o, ", \"responses\": {")) return -1;
-    if (response_array || response_object) {
+    int denied = entry && entry->resource_policy && entry->access[op].mode == BB_ACCESS_DENY;
+    if (denied) {
+        if (append(o, "\"403\": {\"description\": \"Forbidden\"}")) return -1;
+    } else if (response_array || response_object) {
         char ref[256]; snprintf(ref, sizeof(ref), "#/components/schemas/%s", schema_name);
         const char *success_code = strcmp(operation, "create") == 0 ? "201" : "200";
         if (append(o, "\"") || append(o, success_code) || append(o, "\": {\"description\": \"Successful response\", \"content\": {\"application/json\": {\"schema\": {")) return -1;
@@ -231,12 +253,19 @@ static int append_operation(text_buf_t *o, const char *name, const char *operati
         const char *code = strcmp(operation, "delete") == 0 ? "204" : "200";
         if (append(o, "\"") || append(o, code) || append(o, "\": {\"description\": \"Success\"}")) return -1;
     }
+    if (entry && entry->resource_policy) {
+        bb_codegen_access_mode_t mode = entry->access[op].mode;
+        if ((mode == BB_ACCESS_AUTHENTICATED || mode == BB_ACCESS_PERMISSION || mode == BB_ACCESS_ROLE) &&
+            append(o, ", \"401\": {\"description\": \"Unauthorized\"}")) return -1;
+        if ((mode == BB_ACCESS_PERMISSION || mode == BB_ACCESS_ROLE) &&
+            append(o, ", \"403\": {\"description\": \"Forbidden\"}")) return -1;
+    }
     if (append(o, ", \"400\": {\"description\": \"Invalid request\"}, \"404\": {\"description\": \"Not found\"}, \"500\": {\"description\": \"Internal server error\"}}}")) return -1;
     return 0;
 }
 
 static int render_openapi(text_buf_t *o, const char *name, const char *route,
-                          unsigned int ops, bb_json_t *schema)
+                          unsigned int ops, bb_json_t *schema, const bb_codegen_ir_manifest_t *entry)
 {
     const char *schema_name = bb_json_get_value_text(bb_json_object_get_value(schema, "name"));
     char endpoint[512], create_name[128], update_name[128];
@@ -255,11 +284,11 @@ static int render_openapi(text_buf_t *o, const char *name, const char *route,
         first_path = 0;
         if (append(o, "\n    ") || append_json_string(o, endpoint) || append(o, ": {")) return -1;
         int first_method = 1;
-        if (group == 0 && (ops & BB_WEB_OP_LIST)) { if (append_operation(o,name,"list","get",schema,0,1,0,0)) return -1; first_method = 0; }
-        if (group == 0 && (ops & BB_WEB_OP_CREATE)) { if (!first_method && append(o, ",")) return -1; if (append_operation(o,name,"create","post",schema,1,0,1,0)) return -1; }
-        if (group == 1 && (ops & BB_WEB_OP_GET)) { if (append_operation(o,name,"get","get",schema,0,0,1,1)) return -1; first_method = 0; }
-        if (group == 1 && (ops & BB_WEB_OP_UPDATE)) { if (!first_method && append(o, ",")) return -1; if (append_operation(o,name,"update","put",schema,1,0,1,1)) return -1; first_method = 0; }
-        if (group == 1 && (ops & BB_WEB_OP_DELETE)) { if (!first_method && append(o, ",")) return -1; if (append_operation(o,name,"delete","delete",schema,0,0,0,1)) return -1; }
+        if (group == 0 && (ops & BB_WEB_OP_LIST)) { if (append_operation(o,name,"list","get",schema,0,1,0,0,entry,BB_WEB_LIST)) return -1; first_method = 0; }
+        if (group == 0 && (ops & BB_WEB_OP_CREATE)) { if (!first_method && append(o, ",")) return -1; if (append_operation(o,name,"create","post",schema,1,0,1,0,entry,BB_WEB_CREATE)) return -1; }
+        if (group == 1 && (ops & BB_WEB_OP_GET)) { if (append_operation(o,name,"get","get",schema,0,0,1,1,entry,BB_WEB_GET)) return -1; first_method = 0; }
+        if (group == 1 && (ops & BB_WEB_OP_UPDATE)) { if (!first_method && append(o, ",")) return -1; if (append_operation(o,name,"update","put",schema,1,0,1,1,entry,BB_WEB_UPDATE)) return -1; first_method = 0; }
+        if (group == 1 && (ops & BB_WEB_OP_DELETE)) { if (!first_method && append(o, ",")) return -1; if (append_operation(o,name,"delete","delete",schema,0,0,0,1,entry,BB_WEB_DELETE)) return -1; }
         if (append(o, "\n    }")) return -1;
     }
     if (append(o, "\n  },\n  \"components\": {\n    \"schemas\": {\n      ") || append_json_string(o, schema_name) || append(o, ": ") || append_openapi_schema(o, schema, 0) || append(o, ",\n      ")) return -1;
@@ -268,13 +297,20 @@ static int render_openapi(text_buf_t *o, const char *name, const char *route,
     return append(o, "\n    }\n  }\n}\n");
 }
 
-static int render(bb_json_t *m,bb_json_t *schema_manifest,const char *path,text_buf_t *h,text_buf_t *c,text_buf_t *o)
+static int render(bb_json_t *m,bb_json_t *schema_manifest,const char *path,text_buf_t *h,text_buf_t *c,text_buf_t *o, const bb_codegen_ir_manifest_t *entry)
 {
-    (void)path;
     bb_json_t *nj=bb_json_object_get_value(m,"name"), *pj=bb_json_object_get_value(m,"path"), *sj=bb_json_object_get_value(m,"schema");
-    const char *name=nj?bb_json_get_value_text(nj):NULL, *route=pj?bb_json_get_value_text(pj):NULL, *schema=sj?bb_json_get_value_text(sj):NULL;
-    int ok=0; unsigned int ops=operations(m,&ok);
-    if(!valid_ident(name)||!valid_ident(schema)||!valid_path(route)||!ok){
+    const char *name=nj && bb_json_get_type(nj)==BB_JSON_TEXT ? bb_json_get_value_text(nj):NULL;
+    const char *route=pj && bb_json_get_type(pj)==BB_JSON_TEXT ? bb_json_get_value_text(pj):NULL;
+    const char *schema=sj && bb_json_get_type(sj)==BB_JSON_TEXT ? bb_json_get_value_text(sj):NULL;
+    unsigned int ops = entry ? entry->web_operations : bb_codegen_web_operations(m);
+    const bb_codegen_ir_policy_t *policy = entry ? entry->resource_policy : NULL;
+    if (!bb_codegen_web_properties_valid(m) ||
+        (bb_json_object_get_value(m, "security_policy") && !policy)) {
+        fprintf(stderr, "bb-codegen: %s: unsupported web.resource property or unresolved security_policy (requires validated project)\n", path);
+        return -1;
+    }
+    if(!valid_ident(name)||!valid_ident(schema)||!valid_path(route)||!ops){
         fprintf(stderr,"bb-codegen: web.resource '%s' requires a C identifier name/schema, a safe absolute path, and unique operations from list/create/get/update/delete\n",name?name:"(unnamed)"); return -1;
     }
     char line[2048];
@@ -305,15 +341,45 @@ static int render(bb_json_t *m,bb_json_t *schema_manifest,const char *path,text_
         if (append(h,line)) return -1;
     }
     if (append(h,"#ifdef __cplusplus\n}\n#endif\n#endif\n")) return -1;
-    snprintf(line,sizeof(line),"/* Generated by bb-codegen. Implement the declared handler hooks in your application. */\n#include \"%s_resource.generated.h\"\nvoid %s_register_routes(bb_server_t *server)\n{\n    if (!server) return;\n",name,name);if(append(c,line))return -1;
+    snprintf(line,sizeof(line),"/* Generated by bb-codegen. Implement the declared handler hooks in your application. */\n#include \"%s_resource.generated.h\"\n",name);
+    if (append(c,line)) return -1;
+    if (policy) {
+        snprintf(line,sizeof(line),"#include \"%s_policy.generated.h\"\n",policy->name);
+        if (append(c,line)) return -1;
+        for (size_t i=0;i<BB_WEB_OPERATION_COUNT;++i) if (ops&defs[i].bit) {
+            const bb_codegen_access_t *a = &entry->access[i];
+            const char *mode = access_name(a->mode);
+            char target[256] = "0";
+            if (!mode) return -1;
+            if (a->mode == BB_ACCESS_PERMISSION)
+                snprintf(target,sizeof(target),"%s_permission_%s",policy->name,policy->permissions[a->target]);
+            else if (a->mode == BB_ACCESS_ROLE)
+                snprintf(target,sizeof(target),"%s_role_%s",policy->name,policy->roles[a->target].name);
+            snprintf(line,sizeof(line),"\nstatic bb_error_t %s_%s_guarded(bb_request_t *req, bb_response_t *res)\n{\n",
+                     name,defs[i].op);
+            if (append(c,line)) return -1;
+            if (a->mode == BB_ACCESS_DENY) {
+                snprintf(line,sizeof(line),"    return %s_authorize(req, res, %s_access_deny, 0);\n}\n",
+                         policy->name,policy->name);
+            } else {
+                snprintf(line,sizeof(line),"    bb_error_t err = %s_authorize(req, res, %s_access_%s, %s);\n"
+                         "    if (BB_FAILED(err)) return err;\n    return %s_%s_handler(req, res);\n}\n",
+                         policy->name,policy->name,mode,target,name,defs[i].op);
+            }
+            if (append(c,line)) return -1;
+        }
+    }
+    snprintf(line,sizeof(line),"void %s_register_routes(bb_server_t *server)\n{\n    if (!server) return;\n",name);
+    if (append(c,line)) return -1;
     for(size_t i=0;i<5;i++) if(ops&defs[i].bit){
         const char *method=i==0?"GET":i==1?"POST":i==2?"GET":i==3?"PUT":"DELETE";
-        char endpoint[512]; if(i<2)snprintf(endpoint,sizeof(endpoint),"%s",route);else snprintf(endpoint,sizeof(endpoint),"%s/{id}",route);
-        snprintf(line,sizeof(line),"    bb_server_add_route(server, \"%s\", \"%s\", %s_%s_handler);\n",method,endpoint,name,defs[i].op);if(append(c,line))return -1;
+        char endpoint[512]; if(i<2)snprintf(endpoint,sizeof(endpoint),"%s",route);else snprintf(endpoint,sizeof(endpoint),"%s/:id",route);
+        snprintf(line,sizeof(line),"    bb_server_add_route(server, \"%s\", \"%s\", %s_%s_%s);\n",method,endpoint,name,defs[i].op,policy?"guarded":"handler");
+        if(append(c,line))return -1;
     }
     if(append(c,"}\n"))return -1;
     if (schema_manifest)
-        return render_openapi(o, name, route, ops, schema_manifest);
+        return render_openapi(o, name, route, ops, schema_manifest, entry);
     char title[256];
     snprintf(title, sizeof(title), "%s API", name);
     if (append(o, "{\n  \"openapi\": \"3.0.3\",\n  \"info\": {\"title\": ") || append_json_string(o, title) || append(o, ", \"version\": \"1.0.0\"},\n  \"paths\": {")) return -1;
@@ -343,27 +409,37 @@ static int paths(const char *out,const char *name,char *h,char *c,char *o)
     int a=snprintf(h,1024,"%s/%s_resource.generated.h",out,name), b=snprintf(c,1024,"%s/%s_resource.generated.c",out,name), d=snprintf(o,1024,"%s/%s.openapi.generated.json",out,name);
     return a<0||a>=1024||b<0||b>=1024||d<0||d>=1024?-1:0;
 }
-static int generate_with_schema(bb_json_t *m,bb_json_t *schema,const char *mp,const char *out)
+static int generate_with_schema(bb_json_t *m,bb_json_t *schema,const char *mp,const char *out,const bb_codegen_ir_manifest_t *entry)
 {
     text_buf_t h={0},c={0},o={0}; bb_json_t *n=bb_json_object_get_value(m,"name"); const char *name=n?bb_json_get_value_text(n):"resource";
-    if(render(m,schema,mp,&h,&c,&o))goto fail;
+    if(render(m,schema,mp,&h,&c,&o,entry))goto fail;
     char hp[1024],cp[1024],op[1024]; if(paths(out,name,hp,cp,op))goto fail; bb_mkdir(out);
     if(write_file(hp,h.data)||write_file(cp,c.data)||write_file(op,o.data))goto fail;
     printf("bb-codegen: wrote %s, %s, %s\n",hp,cp,op); free(h.data);free(c.data);free(o.data);return 0;
 fail: free(h.data);free(c.data);free(o.data);return 1;
 }
-static int check_with_schema(bb_json_t *m,bb_json_t *schema,const char *mp,const char *out)
+static int check_with_schema(bb_json_t *m,bb_json_t *schema,const char *mp,const char *out,const bb_codegen_ir_manifest_t *entry)
 {
     text_buf_t h={0},c={0},o={0}; bb_json_t *n=bb_json_object_get_value(m,"name"); const char *name=n?bb_json_get_value_text(n):"resource";
-    if(render(m,schema,mp,&h,&c,&o))goto fail;
+    if(render(m,schema,mp,&h,&c,&o,entry))goto fail;
     char hp[1024],cp[1024],op[1024]; if(paths(out,name,hp,cp,op))goto fail;
     const char *expected[]={h.data,c.data,o.data}; const char *files[]={hp,cp,op}; int stale=0;
     for(int i=0;i<3;i++){char *actual=NULL;if(read_file(files[i],&actual)||!text_equal(expected[i],actual)){fprintf(stderr,"bb-codegen: STALE (or missing): %s\n",files[i]);stale=1;}free(actual);}
     free(h.data);free(c.data);free(o.data);return stale;
 fail:free(h.data);free(c.data);free(o.data);return 1;
 }
-static int generate(bb_json_t *m,const char *mp,const char *out) { return generate_with_schema(m, NULL, mp, out); }
-static int check(bb_json_t *m,const char *mp,const char *out) { return check_with_schema(m, NULL, mp, out); }
-int bb_codegen_web_resource_generate_project(bb_json_t *m, bb_json_t *schema, const char *mp, const char *out) { return schema ? generate_with_schema(m, schema, mp, out) : 1; }
-int bb_codegen_web_resource_check_project(bb_json_t *m, bb_json_t *schema, const char *mp, const char *out) { return schema ? check_with_schema(m, schema, mp, out) : 1; }
-const bb_codegen_generator_t bb_codegen_web_resource_generator={.generate=generate,.check=check};
+static int generate(bb_json_t *m,const char *mp,const char *out) { return generate_with_schema(m, NULL, mp, out, NULL); }
+static int check(bb_json_t *m,const char *mp,const char *out) { return check_with_schema(m, NULL, mp, out, NULL); }
+int bb_codegen_web_resource_generate_project(bb_json_t *m, bb_json_t *schema, const char *mp, const char *out) { return schema ? generate_with_schema(m, schema, mp, out, NULL) : 1; }
+int bb_codegen_web_resource_check_project(bb_json_t *m, bb_json_t *schema, const char *mp, const char *out) { return schema ? check_with_schema(m, schema, mp, out, NULL) : 1; }
+static int run_project(const bb_codegen_project_t *p, size_t index, const char *out, int check_only)
+{
+    const bb_codegen_ir_manifest_t *entry = &p->manifests[index];
+    if (!entry->dependency_count || entry->dependencies[0] >= p->count) return 1;
+    bb_json_t *schema = p->manifests[entry->dependencies[0]].manifest;
+    return check_only ? check_with_schema(entry->manifest, schema, entry->path, out, entry)
+                      : generate_with_schema(entry->manifest, schema, entry->path, out, entry);
+}
+const bb_codegen_generator_t bb_codegen_web_resource_generator={
+    .generate=generate,.check=check,.run_project=run_project
+};

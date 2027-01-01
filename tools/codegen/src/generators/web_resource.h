@@ -3,8 +3,8 @@
 #include "manifest.h"
 extern const bb_codegen_generator_t bb_codegen_web_resource_generator;
 
-/* Project-aware entry points used by the CLI after IR dependency resolution.
- * schema_manifest is the resolved persist.schema manifest for this resource. */
+/* Legacy schema-aware entry points. Policy-bound resources require the
+ * registry's run_project callback on a fully resolved project IR. */
 int bb_codegen_web_resource_generate_project(bb_json_t *manifest,
                                              bb_json_t *schema_manifest,
                                              const char *manifest_path,

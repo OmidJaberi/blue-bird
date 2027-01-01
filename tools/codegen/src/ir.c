@@ -1,4 +1,5 @@
 #include "ir.h"
+#include "security_ir.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@ void bb_codegen_project_destroy(bb_codegen_project_t *p)
     if (!p) return;
     for (size_t i = 0; i < p->count; ++i) {
         bb_codegen_ir_manifest_t *m = &p->manifests[i];
+        bb_codegen_security_destroy(m->policy);
         free(m->path); free(m->name); free(m->kind); free(m->dependencies);
         if (m->manifest) bb_json_destroy(m->manifest);
     }
@@ -115,6 +117,11 @@ int bb_codegen_project_load(const char *const *paths, size_t count,
     for (size_t i = 0; i < count; ++i) {
         bb_codegen_ir_manifest_t *m = &p->manifests[i];
         if (strcmp(m->kind, "web.resource") != 0) continue;
+        m->web_operations = bb_codegen_web_operations(m->manifest);
+        if (!m->web_operations || !bb_codegen_web_properties_valid(m->manifest)) {
+            fprintf(stderr, "bb-codegen: %s: invalid operations or unsupported web.resource property\n", m->path);
+            goto fail;
+        }
         bb_json_t *schema = bb_json_object_get_value(m->manifest, "schema");
         if (!schema || bb_json_get_type(schema) != BB_JSON_TEXT) {
             fprintf(stderr, "bb-codegen: %s: web.resource requires a string schema reference\n", m->path);
@@ -131,6 +138,8 @@ int bb_codegen_project_load(const char *const *paths, size_t count,
         m->dependencies = deps;
         m->dependencies[m->dependency_count++] = (size_t)target;
     }
+
+    if (bb_codegen_security_resolve(p) != 0) goto fail;
 
     *out_project = p;
     return 0;

@@ -37,7 +37,8 @@ static void test_generate_and_check(void)
     BB_ASSERT(strstr(h,"TaskResource_repo_update")!=NULL);
     BB_ASSERT(strstr(h,"TaskResource_repo_delete")!=NULL);
     BB_ASSERT(strstr(c,"bb_server_add_route(server, \"POST\", \"/api/tasks\"")!=NULL);
-    BB_ASSERT(strstr(c,"/api/tasks/{id}")!=NULL);
+    BB_ASSERT(strstr(c,"/api/tasks/:id")!=NULL);
+    BB_ASSERT(strstr(o,"/api/tasks/{id}")!=NULL);
     BB_ASSERT(strstr(o,"\"openapi\": \"3.0.3\"")!=NULL);
     BB_ASSERT(strstr(o,"TaskResource_delete")!=NULL);
     free(h);free(c);free(o);bb_json_destroy(m);

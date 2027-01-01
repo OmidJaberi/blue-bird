@@ -1,0 +1,61 @@
+{
+    "version": 1,
+    "kind": "security.policy",
+    "name": "TaskAccess",
+    "permissions": [
+        "edit_tasks",
+        "unassigned"
+    ],
+    "roles": [
+        {
+            "name": "editor",
+            "permissions": [
+                "edit_tasks"
+            ]
+        },
+        {
+            "name": "admin",
+            "permissions": [
+                "edit_tasks"
+            ]
+        },
+        {
+            "name": "auditor",
+            "permissions": []
+        }
+    ],
+    "rules": [
+        {
+            "resource": "SecuredTaskResource",
+            "access": "authenticated"
+        },
+        {
+            "resource": "SecuredTaskResource",
+            "operation": "list",
+            "access": "public"
+        },
+        {
+            "resource": "SecuredTaskResource",
+            "operation": "update",
+            "access": "permission",
+            "permission": "edit_tasks"
+        },
+        {
+            "resource": "SecuredTaskResource",
+            "operation": "delete",
+            "access": "role",
+            "role": "admin"
+        },
+        {
+            "resource": "ArchiveResource",
+            "operation": "delete",
+            "access": "deny"
+        },
+        {
+            "resource": "ArchiveResource",
+            "operation": "get",
+            "access": "permission",
+            "permission": "unassigned"
+        }
+    ]
+}

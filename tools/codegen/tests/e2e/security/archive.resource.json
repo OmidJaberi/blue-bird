@@ -1,0 +1,9 @@
+{
+    "version": 1,
+    "kind": "web.resource",
+    "name": "ArchiveResource",
+    "schema": "Task",
+    "path": "/api/archive",
+    "security_policy": "TaskAccess",
+    "operations": ["list", "get", "delete"]
+}

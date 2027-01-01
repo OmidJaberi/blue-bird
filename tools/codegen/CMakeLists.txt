@@ -9,11 +9,13 @@ configure_file(
 add_library(bb_codegen_core
     src/manifest.c
     src/ir.c
+    src/security_ir.c
     src/schema_migration.c
     src/schema_diff.c
     src/schema_sql.c
     src/generators/persist_schema.c
     src/generators/web_resource.c
+    src/generators/security_policy.c
 )
 
 target_include_directories(bb_codegen_core

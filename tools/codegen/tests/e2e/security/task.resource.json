@@ -1,0 +1,9 @@
+{
+    "version": 1,
+    "kind": "web.resource",
+    "name": "SecuredTaskResource",
+    "schema": "Task",
+    "path": "/api/tasks",
+    "security_policy": "TaskAccess",
+    "operations": ["list", "create", "get", "update", "delete"]
+}

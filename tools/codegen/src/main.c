@@ -3,6 +3,7 @@
 #include "schema_migration.h"
 #include "generators/persist_schema.h"
 #include "generators/web_resource.h"
+#include "generators/security_policy.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -32,6 +33,7 @@ static void register_generators(void)
 {
     bb_codegen_register_generator("persist.schema", &bb_codegen_persist_schema_generator);
     bb_codegen_register_generator("web.resource", &bb_codegen_web_resource_generator);
+    bb_codegen_register_generator("security.policy", &bb_codegen_security_policy_generator);
 }
 
 int main(int argc, char **argv)
@@ -116,23 +118,18 @@ int main(int argc, char **argv)
     {
         bb_codegen_ir_manifest_t *entry = &project->manifests[i];
         int rc;
-        if (strcmp(entry->kind, "web.resource") == 0)
+        const bb_codegen_generator_t *generator = bb_codegen_get_generator(entry->kind);
+        if (!generator)
         {
-            if (entry->dependency_count == 0 || entry->dependencies[0] >= project->count)
-            {
-                fprintf(stderr, "bb-codegen: %s: unresolved schema dependency\n", entry->path);
-                failures++;
-                continue;
-            }
-            bb_json_t *schema = project->manifests[entry->dependencies[0]].manifest;
-            rc = check_only
-                ? bb_codegen_web_resource_check_project(entry->manifest, schema, entry->path, out_dir)
-                : bb_codegen_web_resource_generate_project(entry->manifest, schema, entry->path, out_dir);
+            fprintf(stderr, "bb-codegen: %s: no generator registered for kind '%s'\n", entry->path, entry->kind);
+            rc = 1;
         }
+        else if (generator->run_project)
+            rc = generator->run_project(project, i, out_dir, check_only);
         else
-        {
-            rc = bb_codegen_run(entry->path, out_dir, check_only);
-        }
+            rc = check_only
+                ? generator->check(entry->manifest, entry->path, out_dir)
+                : generator->generate(entry->manifest, entry->path, out_dir);
         if (rc != 0) failures++;
     }
 

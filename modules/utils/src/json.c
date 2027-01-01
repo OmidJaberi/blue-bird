@@ -1215,9 +1215,9 @@ static bool white_space(char c)
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
-static int parse_json_str_partial(bb_json_t **json, char *buffer, int depth);
+static int parse_json_str_partial(bb_json_t **json, char *buffer, int depth, bool unique_keys);
 
-static int parse_json_str_array(bb_json_t **json, char *buffer, int depth)
+static int parse_json_str_array(bb_json_t **json, char *buffer, int depth, bool unique_keys)
 {
     BB_ASSERT_MSG(buffer[0] == '[', "Invalid array start.");
     if (depth >= BB_JSON_MAX_DEPTH)
@@ -1237,7 +1237,7 @@ static int parse_json_str_array(bb_json_t **json, char *buffer, int depth)
     while (buffer[index] != '\0')
     {
         bb_json_t *child = NULL;
-        int res = parse_json_str_partial(&child, buffer + index, depth + 1);
+        int res = parse_json_str_partial(&child, buffer + index, depth + 1, unique_keys);
         if (res < 0)
         {
             goto failure;
@@ -1265,7 +1265,7 @@ failure:
     return -1;
 }
 
-static int parse_and_add_json_object_pair(bb_json_t *object, char *buffer, int depth)
+static int parse_and_add_json_object_pair(bb_json_t *object, char *buffer, int depth, bool unique_keys)
 {
     BB_ASSERT_MSG(object->type == BB_JSON_OBJECT, "Invalid JSON type.");
     if (buffer[0] != '\"')
@@ -1286,10 +1286,17 @@ static int parse_and_add_json_object_pair(bb_json_t *object, char *buffer, int d
     index++;
     while (white_space(buffer[index])) index++;
     bb_json_t *value = NULL;
-    int res = parse_json_str_partial(&value, buffer + index, depth + 1);
+    int res = parse_json_str_partial(&value, buffer + index, depth + 1, unique_keys);
     if (res < 0)
     {
         free(key);
+        return -1;
+    }
+
+    if (unique_keys && bb_json_object_get_value(object, key))
+    {
+        free(key);
+        bb_json_destroy(value);
         return -1;
     }
 
@@ -1303,7 +1310,7 @@ static int parse_and_add_json_object_pair(bb_json_t *object, char *buffer, int d
     return res + index;
 }
 
-static int parse_json_str_object(bb_json_t **json, char *buffer, int depth)
+static int parse_json_str_object(bb_json_t **json, char *buffer, int depth, bool unique_keys)
 {
     BB_ASSERT_MSG(buffer[0] == '{', "Invalid object start.");
     if (depth >= BB_JSON_MAX_DEPTH)
@@ -1323,7 +1330,7 @@ static int parse_json_str_object(bb_json_t **json, char *buffer, int depth)
     while (buffer[index] != '\0')
     {
         // A key/value pair is required here, so "{"a":1,}" fails: '}' is not a valid key.
-        int res = parse_and_add_json_object_pair(*json, buffer + index, depth);
+        int res = parse_and_add_json_object_pair(*json, buffer + index, depth, unique_keys);
         if (res < 0) goto failure;
         index += res;
         while (white_space(buffer[index])) index++;
@@ -1342,7 +1349,7 @@ failure:
     return -1;
 }
 
-static int parse_json_str_partial(bb_json_t **json, char *buffer, int depth)
+static int parse_json_str_partial(bb_json_t **json, char *buffer, int depth, bool unique_keys)
 {
     int index = 0;
     while (white_space(buffer[index])) index++;
@@ -1350,10 +1357,10 @@ static int parse_json_str_partial(bb_json_t **json, char *buffer, int depth)
     switch (buffer[index])
     {
         case '{':
-            res = parse_json_str_object(json, buffer + index, depth);
+            res = parse_json_str_object(json, buffer + index, depth, unique_keys);
             break;
         case '[':
-            res = parse_json_str_array(json, buffer + index, depth);
+            res = parse_json_str_array(json, buffer + index, depth, unique_keys);
             break;
         case 'n':
             res = parse_json_str_null(json, buffer + index);
@@ -1378,14 +1385,14 @@ static int parse_json_str_partial(bb_json_t **json, char *buffer, int depth)
     return res < 0 ? -1 : res + index;
 }
 
-bb_json_t *bb_json_parse(char *buffer)
+static bb_json_t *parse_document(char *buffer, bool unique_keys)
 {
     if (!buffer)
     {
         return NULL;
     }
     bb_json_t *json = NULL;
-    int res = parse_json_str_partial(&json, buffer, 0);
+    int res = parse_json_str_partial(&json, buffer, 0, unique_keys);
     if (res < 1)
     {
         return NULL;
@@ -1400,6 +1407,11 @@ bb_json_t *bb_json_parse(char *buffer)
         json = NULL;
     }
     return json;
+}
+
+bb_json_t *bb_json_parse(char *buffer)
+{
+    return parse_document(buffer, false);
 }
 
 bool bb_json_equal(bb_json_t *json_a, bb_json_t *json_b)
@@ -1546,7 +1558,7 @@ bb_json_t *bb_json_clone(bb_json_t *json)
     return copy;
 }
 
-bb_json_t *bb_json_load(const char *path)
+static bb_json_t *load_document(const char *path, bool unique_keys)
 {
     if (!path) return NULL;
 
@@ -1592,9 +1604,19 @@ bb_json_t *bb_json_load(const char *path)
     if (read >= 3 && memcmp(buffer, "\xEF\xBB\xBF", 3) == 0)
         start += 3;
 
-    bb_json_t *json = bb_json_parse(start);
+    bb_json_t *json = parse_document(start, unique_keys);
     free(buffer);
     return json;
+}
+
+bb_json_t *bb_json_load(const char *path)
+{
+    return load_document(path, false);
+}
+
+bb_json_t *bb_json_load_unique(const char *path)
+{
+    return load_document(path, true);
 }
 
 bb_error_t bb_json_dump(bb_json_t *json, const char *path)

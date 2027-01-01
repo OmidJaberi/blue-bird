@@ -14,7 +14,7 @@ static size_t g_generator_count = 0;
 
 int bb_codegen_register_generator(const char *kind, const bb_codegen_generator_t *generator)
 {
-    if (!kind || !*kind || !generator || !generator->generate || !generator->check)
+    if (!kind || !*kind || !generator || (!generator->run_project && (!generator->generate || !generator->check)))
         return -1;
 
     if (bb_codegen_get_generator(kind))
@@ -43,11 +43,11 @@ const bb_codegen_generator_t *bb_codegen_get_generator(const char *kind)
 
 bb_json_t *bb_codegen_load_manifest(const char *path)
 {
-    bb_json_t *manifest = bb_json_load(path);
+    bb_json_t *manifest = bb_json_load_unique(path);
 
     if (!manifest)
     {
-        fprintf(stderr, "bb-codegen: failed to read/parse manifest '%s'\n", path);
+        fprintf(stderr, "bb-codegen: failed to read/parse manifest '%s' (invalid JSON or duplicate object keys)\n", path);
         return NULL;
     }
 
@@ -99,6 +99,13 @@ int bb_codegen_run(const char *manifest_path, const char *out_dir, int check_onl
     {
         fprintf(stderr, "bb-codegen: no generator registered for kind '%s' (from '%s')\n",
                 kind, manifest_path);
+        bb_json_destroy(manifest);
+        return 1;
+    }
+
+    if (!generator->generate || !generator->check)
+    {
+        fprintf(stderr, "bb-codegen: %s: %s requires a validated project\n", manifest_path, kind);
         bb_json_destroy(manifest);
         return 1;
     }

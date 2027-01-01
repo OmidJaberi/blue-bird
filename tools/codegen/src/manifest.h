@@ -15,9 +15,11 @@
  * are present, and hand the raw manifest off to whichever generator is
  * registered for that "kind". It has zero knowledge of what a
  * "persist.schema" manifest actually contains -- that's the generator's
- * job. New manifest kinds (web.route, security.policy, ...) plug in by
- * registering a generator, never by touching this file.
+ * job. Project-level validation and dependency resolution belong in the IR.
+ * Generators register their raw or project-aware output callbacks.
  * --------------------------- */
+
+typedef struct bb_codegen_project bb_codegen_project_t;
 
 typedef struct {
     /* Runs a validated manifest, writing generated output into out_dir.
@@ -32,6 +34,10 @@ typedef struct {
      * check` in CI to catch a manifest that was edited without
      * regenerating. */
     int (*check)(bb_json_t *manifest, const char *manifest_path, const char *out_dir);
+    /* Optional project-aware dispatch. Project-only generators may leave
+     * the two raw-manifest callbacks NULL. */
+    int (*run_project)(const bb_codegen_project_t *project, size_t index,
+                       const char *out_dir, int check_only);
 } bb_codegen_generator_t;
 
 /* Registers a generator for a manifest "kind". Returns 0 on success, -1

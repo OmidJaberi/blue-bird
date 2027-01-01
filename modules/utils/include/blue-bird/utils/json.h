@@ -71,6 +71,9 @@ bb_json_t *bb_json_clone(bb_json_t *json);
 
 // File
 bb_json_t *bb_json_load(const char *path);
+/* Like bb_json_load, but rejects duplicate object keys at any depth.
+ * Use for manifests/configuration where replacement can hide conflicts. */
+bb_json_t *bb_json_load_unique(const char *path);
 bb_error_t bb_json_dump(bb_json_t *json, const char *path);
 
 static inline bb_json_t *bb_json_new_null(void)
